@@ -1,13 +1,21 @@
 import { createGitExplorer } from "./git.js";
+import { runButtonRequest, trackRequestButton } from "./request-button.js";
 const $ = (selector) => document.querySelector(selector);
 const state = {
   speedMode: localStorage.getItem("workflow.speedMode") || "default",
   tasks: [], filter: "all", selected: null, conversation: [],
-  conversationError: "", draft: "", approvalDraft: "", revisionDrafts: new Map(), riskDrafts: {},
+  releasePollTaskID: null, releaseConflictDrafts: new Map(), deploymentDrafts: new Map(),
+  conversationError: "", draft: "", approvalDraft: "", revisionDrafts: new Map(), riskDrafts: new Map(), deploymentRepairDrafts: new Map(),
   codexModels: [], codexDefaultModel: "", codexModelsLoading: false, selectedModel: localStorage.getItem("workflow.codexModel") || "",
   conversationStream: null, activeStreamMessage: null, pendingUserInput: null, answeringUserInput: false, sendingMessage: false, attachments: [], attachmentMenuOpen: false,
+  discussionFullAccessTaskID: null,
 };
 const gitExplorer = createGitExplorer({ api, confirm: confirmNearButton });
+function bindRequestClick(button, request, key = button?.id) {
+  if (!button) return;
+  trackRequestButton(button, key);
+  button.addEventListener("click", () => void runButtonRequest(button, request));
+}
 const sidebarResizeHandle = $("#sidebarResizeHandle");
 function setWorkspaceSidebarWidth(width) {
   const max = Math.max(280, Math.min(460, window.innerWidth - 420));
@@ -46,7 +54,7 @@ const phases = ["plan", "development", "dev_review", "code_review", "risk_review
 const displayPhase = (phase) => phase === "plan_review" ? "plan" : phase;
 const phaseLabels = {
   plan: "Plan 讨论", development: "开发阶段",
-  dev_review: "开发结果审核", code_review: "自动 Code Review", risk_review: "风险审核",
+  dev_review: "开发结果审核", code_review: "Code Review", risk_review: "风险审核",
   release: "自动发布", done: "完成",
 };
 
@@ -131,7 +139,7 @@ function conversationText(message) {
 
   try {
     const payload = JSON.parse(text);
-    if (["plan_ready", "development_complete", "development_revision_requested", "development_checkpoint", "development_blocked", "review_complete", "fix_complete", "apifox_updated"].includes(payload?.type)) return "";
+    if (["plan_ready", "development_complete", "development_revision_requested", "development_checkpoint", "development_blocked", "review_complete", "fix_complete", "apifox_updated", "apifox_failed", "release_conflict_resolved"].includes(payload?.type)) return "";
   } catch {}
   return text;
 }
@@ -152,17 +160,28 @@ document.addEventListener("toggle", (event) => {
   executionDetailsState.set(element.dataset.executionKey, element.open);
 }, true);
 
+function collapseExecutionDetails(message) {
+  const steps = message?.steps;
+  if (!steps?.length) return;
+  const taskID = state.selected?.id;
+  executionDetailsState.set(`group:${taskID}:${steps[0].id}`, false);
+  for (const step of steps) executionDetailsState.delete(`step:${taskID}:${step.id}`);
+}
+
 function fileChangeLabelHTML(label) {
   const fileChangePrefix = "修改文件：";
   if (!label?.startsWith(fileChangePrefix)) return "";
   const paths = label.slice(fileChangePrefix.length).split("、");
+  if (paths.length === 1) {
+    return `<span><span class="execution-action-label">修改文件：</span>${escapeHTML(paths[0])}</span>`;
+  }
   return `<span class="execution-file-change"><span class="execution-action-label">修改文件</span><span class="execution-file-paths">${paths.map((path) => `<span>${escapeHTML(path)}</span>`).join("")}</span></span>`;
 }
 
 function executionStepLabelHTML(step, showDetails) {
   const fileChange = fileChangeLabelHTML(step.label);
   if (fileChange) return fileChange;
-  if (!showDetails) return escapeHTML(step.label);
+  if (!showDetails) return step.command ? `<span>执行命令：${escapeHTML(step.command)}</span>` : escapeHTML(step.label);
 
   const fields = [
     ["原始命令", step.command],
@@ -181,15 +200,38 @@ function executionStepsHTML(message) {
   if (!message.steps?.length) return "";
   const renderStep = (step, showDetails) => `<div class="execution-step"><span class="execution-step-state ${escapeHTML(step.status)}">${step.status === "running" && message.streaming ? "◌" : step.status === "failed" ? "!" : step.status === "running" ? "·" : "✓"}</span>${executionStepLabelHTML(step, showDetails)}</div>`;
   const key = `group:${state.selected?.id}:${message.steps[0].id}`;
-  const expanded = executionDetailsState.get(key) ?? message.streaming;
-  return `<details class="execution-steps" data-execution-key="${escapeHTML(key)}" ${expanded ? "open" : ""}><summary>${message.streaming ? "正在执行" : "执行步骤"} · ${message.steps.length} 项</summary><div class="execution-step-preview">${renderStep(message.steps.at(-1), false)}</div><div class="execution-step-list">${message.steps.map((step) => renderStep(step, true)).join("")}</div></details>`;
+  const expanded = executionDetailsState.get(key) === true;
+  const latestStep = message.streaming ? message.steps.findLast((step) => step.command) : message.steps.at(-1);
+  const preview = latestStep ? `<div class="execution-step-preview">${renderStep(latestStep, false)}</div>` : "";
+  return `<details class="execution-steps" data-execution-key="${escapeHTML(key)}" ${expanded ? "open" : ""}><summary>${message.streaming ? "正在执行" : "执行步骤"} · ${message.steps.length} 项</summary>${preview}<div class="execution-step-list">${message.steps.map((step) => renderStep(step, true)).join("")}</div></details>`;
+}
+
+const conflictConfirmationText = "已确认解决合并冲突";
+
+function isConflictResolutionMessage(message) {
+  if (message.role !== "user") return false;
+  const text = message.rawText || message.text || "";
+  return text === conflictConfirmationText || text === "我已确认解决合并冲突。" ||
+    (text.startsWith("You are working inside Codex Workflow Workbench.") &&
+      text.split("\nUser request or context:\n", 1)[0].includes("\nPhase: release_conflict."));
 }
 
 function conversationHTML() {
-  return state.conversation.map((message) => ({
-    message,
-    text: conversationText(message),
-  }))
+  let conflictResolution = false;
+  const messages = [];
+  for (const message of state.conversation) {
+    if (message.role === "user") {
+      const confirmation = isConflictResolutionMessage(message);
+      if (confirmation && conflictResolution) continue;
+      conflictResolution = confirmation;
+      if (confirmation) {
+        messages.push({ message: { role: "user" }, text: conflictConfirmationText });
+        continue;
+      }
+    }
+    if (!conflictResolution || message.role !== "codex") messages.push({ message, text: conversationText(message) });
+  }
+  return messages
     .filter(({ message, text }) => message.role !== "system" || text !== "工作台自动续跑开发")
     .filter(({ message, text }) => text || message.streaming || message.steps?.length)
     .map(({ message, text }) => message.role === "system" ? `<div class="conversation-notice" role="status">${escapeHTML(text)}</div>` : `<div class="conversation-message ${message.role === "user" ? "user" : "codex"}${message.streaming ? " streaming" : ""}">
@@ -270,8 +312,17 @@ function userInputHTML() {
 
 function renderConversation(forceBottom = false, restoredTop = null) {
   updateSendButton();
+  const discussionAccess = $("#discussionAccess");
+  if (discussionAccess) {
+    const armed = state.discussionFullAccessTaskID === state.selected?.id;
+    discussionAccess.setAttribute("aria-pressed", String(armed));
+    discussionAccess.textContent = armed ? "完全访问" : "只读权限";
+    discussionAccess.disabled = isCodexActive() || state.sendingMessage || state.codexRestarting;
+  }
   const revisionSubmit = $("#submitDevelopmentRevision");
   if (revisionSubmit) revisionSubmit.disabled = state.sendingMessage || state.codexRestarting || Boolean(state.pendingUserInput);
+  const riskConfirm = $('.task-results [data-approval="confirm"]');
+  if (riskConfirm) riskConfirm.disabled = state.sendingMessage || state.codexRestarting || isCodexActive();
   const mode = $("#codexWorkMode");
   if (mode) mode.disabled = isCodexActive() || state.sendingMessage || state.codexRestarting || Boolean(state.pendingUserInput);
   const list = document.querySelector(".conversation-list");
@@ -301,11 +352,18 @@ function renderConversation(forceBottom = false, restoredTop = null) {
     approvalComment.setCustomValidity("");
   });
   list.querySelectorAll("[data-plan-approval]").forEach((button) => {
-    button.addEventListener("click", () => sendApproval(button.dataset.planApproval));
+    bindRequestClick(button, () => sendApproval(button.dataset.planApproval), `${state.selected.id}:plan:${button.dataset.planApproval}`);
   });
   const messageInput = $("#messageInput");
   if (messageInput) messageInput.disabled = messageInput.dataset.phaseGated === "true" || Boolean(state.pendingUserInput);
-  list.querySelector("#userInputForm")?.addEventListener("submit", submitUserInput);
+  const userInputForm = list.querySelector("#userInputForm");
+  const userInputButton = userInputForm?.querySelector('button[type="submit"]');
+  trackRequestButton(userInputButton, `${state.selected.id}:user-input`);
+  userInputForm?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    void runButtonRequest(userInputButton, () => submitUserInput(form));
+  });
   list.querySelectorAll("#userInputForm textarea").forEach((field) => field.addEventListener("keydown", (event) => {
     if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
     event.preventDefault();
@@ -350,6 +408,10 @@ function startConversationStream(taskID) {
       return;
     }
     if (!update) return;
+    if (update.type === "release_updated") {
+      void refreshSelectedTask(taskID, { background: true });
+      return;
+    }
     state.conversationError = "";
     if (update.type === "process_exited") {
       state.codexActive = false;
@@ -393,6 +455,7 @@ function startConversationStream(taskID) {
       state.codexRestarting = update.restarting === true;
       state.codexActive = !update.completed;
       if (update.completed) {
+        collapseExecutionDetails(activeMessage);
         state.sendingMessage = false;
         state.conversation.forEach((message) => { message.streaming = false; });
         state.activeStreamMessage = null;
@@ -453,6 +516,7 @@ function startConversationStream(taskID) {
         state.conversation.push(state.activeStreamMessage);
       }
       if (state.activeStreamMessage) {
+        collapseExecutionDetails(state.activeStreamMessage);
         state.activeStreamMessage.streaming = false;
         if (update.text) {
           const rawText = textAfterSteering(update.text, state.activeStreamMessage);
@@ -573,7 +637,7 @@ function appendUserMessage(text) {
     text,
   };
   state.conversation.push(message);
-  renderConversation(true);
+  renderConversation(!$('#workspace[data-phase="release"] .conversation-panel.is-collapsed'));
   return message;
 }
 
@@ -618,7 +682,7 @@ function renderMarkdownTable(headers, separators, rows) {
   return `<div class="markdown-table"><table><thead><tr>${renderCells(headers, "th")}</tr></thead><tbody>${rows.map((row) => `<tr>${renderCells(row, "td")}</tr>`).join("")}</tbody></table></div>`;
 }
 
-function renderMarkdown(value) {
+function renderMarkdown(value, { hideResultHeadings = false, hidePlanTitle = false } = {}) {
   const lines = value.replace(/\r\n?/g, "\n").split("\n");
   const blocks = [];
   let paragraph = [];
@@ -626,6 +690,7 @@ function renderMarkdown(value) {
   let listType = "";
   let code = [];
   let inCode = false;
+  let seenPlanHeading = false;
 
   const flushParagraph = () => {
     if (paragraph.length) blocks.push(`<p>${paragraph.map(renderInlineMarkdown).join("<br>")}</p>`);
@@ -672,6 +737,17 @@ function renderMarkdown(value) {
       }
     }
     const heading = line.match(/^\s{0,3}(#{1,6})\s+(.+)$/);
+    const boldHeading = line.match(/^\s*\*\*(.+?)\*\*[：:]?\s*$/);
+    const resultHeading = (heading?.[2] || boldHeading?.[1])?.replace(/[\s*：:#]+/g, "");
+    const redundantResultHeading = hideResultHeadings && ["当前实现", "更新后的实现方案"].includes(resultHeading);
+    const redundantPlanTitle = hidePlanTitle && !seenPlanHeading && resultHeading &&
+      (heading?.[1] === "#" || resultHeading.endsWith("方案"));
+    if (resultHeading && !redundantResultHeading) seenPlanHeading = true;
+    if (redundantResultHeading || redundantPlanTitle) {
+      flushParagraph();
+      flushList();
+      continue;
+    }
     const quote = line.match(/^\s*>\s?(.*)$/);
     const item = line.match(/^\s*(?:[-+*]|\d+[.)])\s+(.+)$/);
     if (heading) {
@@ -707,6 +783,11 @@ function isCompleted(task) {
   return task.phase === "done" || task.status === "completed";
 }
 
+function canDiscussRelease(task) {
+  return !isArchived(task) && ((task.phase === "release" && ["waiting_user", "release_failed"].includes(task.status)) ||
+    (task.phase === "done" && task.status === "completed"));
+}
+
 function isArchived(task) {
   return task.status === "archived" || Boolean(task.archivedAt);
 }
@@ -714,7 +795,7 @@ function isArchived(task) {
 function needsUserAction(task) {
   if (task.approval || task.status === "waiting_approval") return true;
   if (task.codexActive && task.status !== "persistence_error") return false;
-  if (["dev_review", "risk_review"].includes(task.phase) && task.status === "waiting_user") return true;
+  if (["dev_review", "risk_review", "release"].includes(task.phase) && task.status === "waiting_user") return true;
   return ["paused", "needs_review", "release_failed", "persistence_error", "codex_error"].includes(task.status);
 }
 
@@ -758,12 +839,24 @@ async function refreshTasks() {
   }
 }
 
-window.setInterval(() => {
-  if (!document.hidden && !state.selected) void refreshTasks();
-}, 3000);
-document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && !state.selected) void refreshTasks();
-});
+async function refreshVisibleTasks() {
+  if (document.hidden) return;
+  if (!state.selected) {
+    await refreshTasks();
+    return;
+  }
+  const { id, phase, status } = state.selected;
+  if (phase !== "release" || status !== "running" || state.releasePollTaskID === id) return;
+  state.releasePollTaskID = id;
+  try {
+    await refreshSelectedTask(id, { background: true });
+  } finally {
+    if (state.releasePollTaskID === id) state.releasePollTaskID = null;
+  }
+}
+
+window.setInterval(refreshVisibleTasks, 3000);
+document.addEventListener("visibilitychange", refreshVisibleTasks);
 
 async function refreshStatus() {
   try {
@@ -816,9 +909,10 @@ function renderRows() {
       template.innerHTML = '<div class="task-row" role="button" tabindex="0"><span><div class="task-name"></div><div class="task-sub"></div></span><span class="repo"></span><span class="phase"></span><span class="state"><i></i><span class="state-label"></span></span><span class="time"></span></div>';
       row = template.content.firstElementChild;
       row.dataset.id = task.id;
-      row.addEventListener("click", () => openTask(row.dataset.id));
+      const open = () => openTask(row.dataset.id);
+      bindRequestClick(row, open, `open-task:${task.id}`);
       row.addEventListener("keydown", (event) => {
-        if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openTask(row.dataset.id); }
+        if (event.key === "Enter" || event.key === " ") { event.preventDefault(); void runButtonRequest(row, open); }
       });
     }
     row.setAttribute("aria-label", `打开任务：${task.title}`);
@@ -855,6 +949,7 @@ function renderRows() {
 }
 
 async function openTask(id) {
+  state.discussionFullAccessTaskID = null;
   stopConversationStream();
   try {
     state.selected = await api(`/api/tasks/${id}`);
@@ -872,9 +967,23 @@ async function openTask(id) {
   }
 }
 
+async function readTaskConversation(id) {
+  const retryDelays = [750, 1500];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await api(`/api/tasks/${id}/conversation`);
+    } catch (error) {
+      const transient = error instanceof TypeError || /app-server (?:连接已关闭|已退出)|请求失败 \(50[0234]\)/.test(error.message);
+      if (!transient || attempt >= retryDelays.length || state.selected?.id !== id) throw error;
+      await new Promise((resolve) => window.setTimeout(resolve, retryDelays[attempt]));
+      if (state.selected?.id !== id) throw error;
+    }
+  }
+}
+
 async function loadTaskConversation(id, { manual = false } = {}) {
   try {
-    const conversation = await api(`/api/tasks/${id}/conversation`);
+    const conversation = await readTaskConversation(id);
     if (state.selected?.id !== id) return;
     const active = state.activeStreamMessage;
     if (active?.streaming && active.priorTurnText !== undefined) return;
@@ -894,8 +1003,13 @@ async function loadTaskConversation(id, { manual = false } = {}) {
   } finally {
     if (state.selected?.id === id) {
       state.conversationLoading = false;
-      const panel = $(".conversation-panel");
-      renderConversation(Boolean(panel && !panel.classList.contains("is-collapsed")));
+      const apifoxStep = state.selected.result?.releaseSteps?.find((step) => step.id === "update_apifox");
+      if ($(".release-panel") && apifoxStep?.status === "success" && !apifoxStep.summary) {
+        renderWorkspace();
+      } else {
+        const panel = $(".conversation-panel");
+        renderConversation(Boolean(panel && !panel.classList.contains("is-collapsed")));
+      }
     }
   }
 }
@@ -1127,11 +1241,13 @@ function showTaskWorkspace() {
   $("#pageTitle").textContent = "任务工作区";
 }
 
-async function refreshSelectedTask(taskID, { manual = false } = {}) {
-  if (state.selected?.id !== taskID) return;
+async function refreshSelectedTask(taskID, { manual = false, background = false } = {}) {
+  const previousTask = state.selected;
+  if (previousTask?.id !== taskID) return;
   try {
     const task = await api(`/api/tasks/${taskID}`);
     if (state.selected?.id !== taskID) return;
+    if (background && (state.selected !== previousTask || JSON.stringify(task) === JSON.stringify(previousTask))) return;
     state.selected = task;
     renderWorkspace();
   } catch (error) {
@@ -1144,20 +1260,12 @@ async function refreshWorkspace() {
   const taskID = state.selected?.id;
   if (!taskID || state.refreshingTaskID === taskID) return;
   state.refreshingTaskID = taskID;
-  const button = $("#refreshWorkspace");
-  button.disabled = true;
-  button.innerHTML = '<span class="refresh-icon is-spinning" aria-hidden="true">↻</span>';
-  button.setAttribute("aria-label", "刷新中");
   const results = await Promise.allSettled([
     refreshSelectedTask(taskID, { manual: true }),
     loadTaskConversation(taskID, { manual: true }),
   ]);
   if (state.refreshingTaskID === taskID) state.refreshingTaskID = null;
   if (state.selected?.id !== taskID) return;
-  const currentButton = $("#refreshWorkspace");
-  currentButton.disabled = false;
-  currentButton.innerHTML = '<span class="refresh-icon" aria-hidden="true">↻</span>';
-  currentButton.setAttribute("aria-label", "刷新");
   const failed = results.find((result) => result.status === "rejected");
   if (failed) alert(`刷新失败，${failed.reason.message}`);
 }
@@ -1373,8 +1481,8 @@ function renderAccountUsage() {
 async function refreshAccountUsage() {
   if (usageRefreshPending) return;
   usageRefreshPending = true;
-  usageRequestFailures = [];
   $("#refreshUsage").disabled = true;
+  usageRequestFailures = [];
   renderAccountUsage();
 
   try {
@@ -1411,9 +1519,440 @@ function runtimeEventIcon(event) {
   return { style: "pending", symbol: "◷", label: "进行中或状态更新" };
 }
 
+function isPendingRisk(risk) {
+  return risk.status !== "accepted" && risk.status !== "fixed";
+}
+
+function renderRiskCard(risk, editable, draft, disabled) {
+  const id = escapeHTML(risk.id);
+  const accepted = risk.status === "accepted" || (editable && draft?.accepted);
+  return `<article class="risk-card">
+    <b>${escapeHTML(risk.title)} · ${escapeHTML(risk.category)}</b>
+    <p>${escapeHTML(risk.location)}：${escapeHTML(risk.impact)}</p>
+    <p>建议：${escapeHTML(risk.suggestion)} · 状态：${escapeHTML(risk.status || "pending")}</p>
+    ${editable ? `<textarea id="riskComment-${id}" rows="2" aria-label="整改意见" placeholder="填写整改意见" ${accepted ? "hidden" : ""} ${disabled ? "disabled" : ""}>${escapeHTML(draft?.comment || "")}</textarea>` : ""}
+    ${editable || accepted ? `<div class="result-action-buttons risk-review-actions risk-card-actions">
+      ${editable && risk.suggestion?.trim() ? `<button type="button" class="button" data-adopt-risk-suggestion ${accepted ? "hidden" : ""} ${disabled ? "disabled" : ""}>采纳建议</button>` : ""}
+      <button type="button" class="button risk-accept-button" data-risk-accept="${id}" aria-pressed="${Boolean(accepted)}" ${!editable || disabled ? "disabled" : ""}>${accepted ? "已接受风险" : "接受风险"}</button>
+    </div>` : ""}
+    ${!editable && risk.comment ? `<p class="risk-comment">处置意见：${escapeHTML(risk.comment)}</p>` : ""}
+  </article>`;
+}
+
+function collectRiskDecisions(pendingRisks, drafts) {
+  const decisions = [];
+  for (const risk of pendingRisks) {
+    const draft = drafts?.get(risk.id);
+    if (draft?.accepted) {
+      decisions.push({ riskId: risk.id, action: "accept", comment: "" });
+    } else if (draft?.comment.trim()) {
+      decisions.push({ riskId: risk.id, action: "fix", comment: draft.comment.trim() });
+    }
+  }
+  return decisions;
+}
+
+function riskSubmitState(pendingRisks, drafts) {
+  const decisions = collectRiskDecisions(pendingRisks, drafts);
+  const hasFixes = decisions.some((decision) => decision.action === "fix");
+  const allAccepted = pendingRisks.length > 0 && !hasFixes && decisions.length === pendingRisks.length;
+  return { label: allAccepted ? "提交风险确认" : "一键整改", enabled: hasFixes || allAccepted, alignLeft: !allAccepted };
+}
+
+function renderDeploymentControls(task) {
+  const value = state.deploymentDrafts.get(task.id) ??
+    (task.result?.deploymentArgs?.length ? JSON.stringify(task.result.deploymentArgs) : "");
+  return `<div class="release-deployment-options">
+    <label for="releaseDeploymentArgs">启动命令或参数</label>
+    <textarea id="releaseDeploymentArgs" rows="2" placeholder="一次性命令示例：system-tag-backfill&#10;常规命令参数示例：--port 8080">${escapeHTML(value)}</textarea>
+    <div class="result-action-buttons">
+      <button type="button" class="button primary" data-approval="deploy_default">直接执行</button>
+      <button type="button" class="button" data-approval="deploy_with_args" ${value.trim() ? "" : "disabled"}>带启动参数执行</button>
+    </div>
+  </div>`;
+}
+
+function parseDeploymentArgs(input) {
+  const value = input.trim();
+  if (value.startsWith("[")) {
+    const args = JSON.parse(value);
+    if (!Array.isArray(args) || !args.length || !args[0]?.trim?.() || args.some((arg) => typeof arg !== "string")) throw new Error();
+    return args;
+  }
+  const args = [];
+  let arg = "", quote = "", escaped = false, started = false;
+  for (const char of value) {
+    if (escaped) {
+      arg += char;
+      escaped = false;
+    } else if (char === "\\" && quote !== "'") {
+      escaped = started = true;
+    } else if (quote) {
+      if (char === quote) quote = "";
+      else arg += char;
+    } else if (char === "'" || char === '"') {
+      quote = char;
+      started = true;
+    } else if (/\s/u.test(char)) {
+      if (started) args.push(arg);
+      arg = "";
+      started = false;
+    } else {
+      arg += char;
+      started = true;
+    }
+  }
+  if (quote || escaped) throw new Error();
+  if (started) args.push(arg);
+  if (!args[0]?.trim()) throw new Error();
+  return args;
+}
+
+function releasePanelSteps(steps) {
+  const grouped = [];
+  for (const step of steps) {
+    if (step.id === "notify" && step.status === "pending") continue;
+    if (!["git_commit", "git_push", "git_merge", "build", "deploy"].includes(step.id)) {
+      grouped.push({ ...step, name: step.id === "git" ? "Git 命令执行" : step.name, parts: [step] });
+      continue;
+    }
+    const git = step.id.startsWith("git_");
+    const groupID = git ? "git" : "deployment";
+    let group = grouped.find((entry) => entry.id === groupID);
+    if (!group) {
+      group = { id: groupID, name: git ? "Git 命令执行" : "构建与部署", parts: [] };
+      grouped.push(group);
+    }
+    group.parts.push(step);
+  }
+  return grouped.map((group) => {
+    if (group.parts.length === 1) return { ...group.parts[0], name: group.name };
+    const active = group.parts.find((step) => step.status === "failed") ||
+      group.parts.find((step) => ["running", "waiting_review", "waiting_input"].includes(step.status)) ||
+      group.parts.find((step) => step.status === "pending") || group.parts.at(-1);
+    const progress = group.parts.flatMap((step) => step.progress?.length ? step.progress
+      : step.status === "pending" ? [] : [{ label: step.activity || step.name, status: step.status }]);
+    const output = group.parts.filter((step) => step.output).map((step) => step.output).join("\n");
+    return { ...active, id: group.id, name: group.name, progress, output,
+      outputMilestones: group.parts.flatMap((step) => step.outputMilestones || []),
+      detailLogIncomplete: group.parts.some((step) => step.detailLogIncomplete),
+      outputTruncated: group.parts.some((step) => step.outputTruncated) };
+  });
+}
+
+function releaseConflictKey(task) {
+  return JSON.stringify([task.id, task.result?.releaseConflict?.repository]);
+}
+
+function conflictReviewPoints(value) {
+  return (value || "").split(/\n+|(?<=[。！？；])/u).map((point) => point.trim()).filter(Boolean);
+}
+
+function renderConflictReview(task) {
+  const conflict = task.result?.releaseConflict;
+  if (!conflict?.files?.length || task.status !== "waiting_user") return "";
+  const drafts = state.releaseConflictDrafts.get(releaseConflictKey(task));
+  const editable = !isArchived(task);
+  return `<form class="release-conflicts" id="releaseConflictForm">
+    <div><h4>审核 dev 合并冲突</h4><p>仓库 ${escapeHTML(conflict.repository)} · ${conflict.files.length} 个冲突文件</p></div>
+    ${conflict.files.map((file) => {
+      const draft = drafts?.get(file.path);
+      const adopted = Boolean(draft?.adopted);
+      return `<article class="release-conflict-card" data-conflict-path="${escapeHTML(file.path)}">
+      <strong>${escapeHTML(file.path)}</strong>
+      ${file.analysis ? `<section class="release-conflict-section">
+        <h5>差异摘要</h5>
+        <ul>${conflictReviewPoints(file.analysis).map((point) => `<li>${escapeHTML(point)}</li>`).join("")}</ul>
+      </section>` : ""}
+      <section class="release-conflict-section">
+        <h5>解决建议</h5>
+        <ol class="release-conflict-suggestion">${conflictReviewPoints(file.suggestion).map((point) => `<li>${escapeHTML(point)}</li>`).join("")}</ol>
+      </section>
+      ${editable ? `<textarea rows="2" required aria-label="冲突解决意见" placeholder="填写这处冲突的解决意见" ${adopted ? "hidden" : ""}>${escapeHTML(draft?.value || "")}</textarea>
+      <div class="result-action-buttons risk-review-actions"><button type="button" class="button" data-adopt-conflict aria-pressed="${adopted}">${adopted ? "已采纳建议" : "采纳建议"}</button></div>` : ""}
+    </article>`;
+    }).join("")}
+    ${editable ? `<div class="result-action-buttons">
+      <button type="submit" class="button primary">确认解决冲突</button>
+      ${conflict.analysisStatus !== "complete" ? '<button type="button" class="button" data-approval="analyze_conflict">生成差异摘要和建议</button>' : ""}
+    </div>` : ""}
+  </form>`;
+}
+
+function compactApifoxProgress(entries) {
+  const groups = new Map();
+  const priority = ["pending", "skipped", "waiting_review", "success", "failed", "running"];
+  for (const entry of entries) {
+    const group = groups.get(entry.label);
+    if (!group) {
+      groups.set(entry.label, { ...entry, count: 1 });
+      continue;
+    }
+    group.count++;
+    if (priority.indexOf(entry.status) > priority.indexOf(group.status)) group.status = entry.status;
+  }
+  const shortLabels = new Map([
+    ["查询 Apifox 项目、分支或接口", "查询项目及接口"],
+    ["读取接口文档（核对现有内容或回读验证）", "读取接口文档"],
+  ]);
+  return [...groups.values()].map((entry) => ({ ...entry, label: shortLabels.get(entry.label) || entry.label }));
+}
+
+function apifoxReleaseOverview(task) {
+  const step = task.result?.releaseSteps?.find((item) => item.id === "update_apifox");
+  if (step?.status !== "success") return null;
+  if (step.summary) return { summary: step.summary, endpoints: step.endpoints || [] };
+  if (state.conversationLoading) return null;
+
+  // Older tasks recorded the verified outcome in the Codex reply.
+  for (let index = state.conversation.length - 1; index >= 0; index--) {
+    const message = state.conversation[index];
+    if (message.role !== "codex") continue;
+    const lines = (message.rawText || message.text || "").split("\n");
+    for (const line of lines) {
+      const marker = "WORKFLOW_EVENT:";
+      const trimmed = line.trim();
+      if (!trimmed.startsWith(marker)) continue;
+      let event;
+      try {
+        event = JSON.parse(trimmed.slice(marker.length));
+      } catch {
+        continue;
+      }
+      if (event?.type !== "apifox_updated") continue;
+      const endpoints = new Map();
+      for (const row of lines) {
+        const columns = row.trim().split("|").map((part) => part.trim().replaceAll("`", ""));
+        const route = columns[1]?.match(/^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\/[^\s?]+)$/u);
+        if (columns[0] === "" && route) {
+          endpoints.set(route[0], { method: route[1], path: route[2], summary: columns[2] });
+        }
+      }
+      return { summary: event.summary, endpoints: event.endpoints || [...endpoints.values()] };
+    }
+  }
+  return { summary: "接口文档已更新并回读验证", endpoints: [] };
+}
+
+function gitReleaseOverview(task) {
+  return (task.result?.releaseGitRepositories || []).filter((repo) => repo.done).map((repo) => {
+    const path = repo.path === "." ? task.repositoryPath : repo.path;
+    const name = path?.split("/").filter(Boolean).at(-1);
+    return name ? `${name} 更改已推送并合入 dev，已切回原开发分支` : "";
+  }).filter(Boolean);
+}
+
+function renderDeploymentRepair(task, releaseDetailsOpen) {
+  const failure = task.deploymentFailure;
+  if (!failure || isArchived(task)) return "";
+  const draft = state.deploymentRepairDrafts.get(task.id) || "";
+  return `<form id="deploymentRepairForm" class="release-conflict-card">
+    <strong>部署失败分析</strong>
+    <div class="release-conflict-section"><h5>失败原因</h5><p>${escapeHTML(failure.reason)}</p></div>
+    ${failure.suggestion ? `<div class="release-conflict-section"><h5>修改建议</h5><div class="conversation-text">${renderMarkdown(failure.suggestion)}</div></div>` : ""}
+    ${failure.report ? `<details class="release-node-details" data-release-details="deployment-failure-report" ${releaseDetailsOpen.has("deployment-failure-report") ? "open" : ""}><summary>远端分析原文</summary><p class="release-step-activity">${escapeHTML(failure.report)}</p></details>` : ""}
+    <label for="deploymentRepairInput">修复意见</label>
+    <textarea id="deploymentRepairInput" rows="3" required>${escapeHTML(draft)}</textarea>
+    <div class="result-action-buttons">
+      ${failure.suggestion ? '<button type="button" class="button" id="adoptDeploymentRepair">采纳建议</button>' : ""}
+      <button type="submit" class="button primary">立即修复</button>
+    </div>
+  </form>`;
+}
+
+let deploymentLogView;
+
+function openDeploymentLog(task, stepId) {
+  const dialog = $("#deploymentLogDialog");
+  $("#deploymentLogContent").textContent = "";
+  deploymentLogView = { taskId: task.id, stepId, logId: task.result?.deploymentLogID, offset: 0, loading: false };
+  dialog.showModal();
+  deploymentLogView.timer = window.setInterval(refreshDeploymentLog, 1000);
+  return refreshDeploymentLog();
+}
+
+async function refreshDeploymentLog() {
+  const view = deploymentLogView;
+  const task = state.selected;
+  if (!view || view.loading || view.taskId !== task?.id) return;
+  const step = releasePanelSteps(task.result?.releaseSteps || []).find((item) => item.id === view.stepId);
+  const body = $("#deploymentLogContent");
+  const notice = $("#deploymentLogNotice");
+  const atBottom = body.scrollHeight - body.clientHeight - body.scrollTop < 18;
+  const showNotice = (message) => {
+    notice.hidden = !message;
+    notice.textContent = message;
+  };
+  const showSavedTail = () => {
+    const text = step?.output || "";
+    if (body.textContent !== text) body.textContent = text;
+    showNotice(step?.outputTruncated ? "旧记录的开头未保存，以下是当时留存的日志。" : text ? "" : "等待命令输出…");
+    if (atBottom) body.scrollTop = body.scrollHeight;
+  };
+  if (!view.logId) {
+    showSavedTail();
+    return;
+  }
+  view.loading = true;
+  try {
+    const response = await fetch(`/api/tasks/${encodeURIComponent(view.taskId)}/deployment-logs/${encodeURIComponent(view.logId)}`, {
+      cache: "no-store",
+      headers: view.offset ? { Range: `bytes=${view.offset}-` } : {},
+    });
+    if (deploymentLogView !== view) return;
+    if (response.status === 404 && !view.offset) {
+      showSavedTail();
+      return;
+    }
+    showNotice(step?.detailLogIncomplete ? "部分日志未能完整记录。" : "");
+    if (response.status === 416) return;
+    if (!response.ok) throw new Error();
+    const chunk = await response.arrayBuffer();
+    if (deploymentLogView !== view) return;
+    if (response.status !== 206) {
+      body.textContent = "";
+      view.offset = 0;
+    }
+    body.append(new TextDecoder().decode(chunk));
+    view.offset += chunk.byteLength;
+    if (!body.textContent) showNotice("等待命令输出…");
+    if (atBottom) body.scrollTop = body.scrollHeight;
+  } catch {
+    if (deploymentLogView === view) showNotice("暂时无法读取详细日志，正在重试。");
+  } finally {
+    view.loading = false;
+    if (deploymentLogView === view && step?.status !== "running" && task.status !== "running") {
+      window.clearInterval(view.timer);
+    }
+  }
+}
+
+function renderReleasePanel(task, open, releaseDetailsOpen = new Set()) {
+  const statuses = {
+    pending: { label: "待执行", icon: "" },
+    running: { label: "执行中", icon: "" },
+    success: { label: "已完成", icon: "✓" },
+    failed: { label: "失败", icon: "!" },
+    skipped: { label: "已跳过", icon: "–" },
+    waiting_review: { label: "等待审核", icon: "!" },
+    waiting_input: { label: "等待执行", icon: "◷" },
+  };
+  const steps = releasePanelSteps(task.result?.releaseSteps || []);
+  const archived = isArchived(task);
+  const deployStep = steps.find((step) => step.name === "构建与部署");
+  const canChooseDeployment = !archived && (deployStep?.status === "waiting_input" || deployStep?.status === "failed");
+  const canRetry = task.status === "release_failed" && !archived && !canChooseDeployment;
+  const currentReleaseStep = (task.result?.releaseSteps || []).find((step) => !["success", "skipped"].includes(step.status));
+  const canSkipReleaseStep = canDiscussRelease(task) && currentReleaseStep &&
+    ["waiting_input", "failed"].includes(currentReleaseStep.status);
+  return `<details class="workspace-panel release-panel" aria-labelledby="releasePanelTitle" ${open ? "open" : ""}>
+    <summary class="panel-title" id="releasePanelTitle">自动发布</summary>
+    <div class="panel-body release-panel-body">
+      ${steps.length ? `<ol class="release-steps">${steps.map((step) => {
+        const status = Object.hasOwn(statuses, step.status) ? step.status : "pending";
+        const { label, icon } = statuses[status];
+        const isGit = step.name === "Git 命令执行";
+        const isApifox = step.id === "update_apifox";
+        const isDeployment = ["build", "deploy", "deployment"].includes(step.id);
+        const deploymentLog = (isDeployment || step.id === "notify") && (step.output || step.outputTruncated || (task.result?.deploymentLogID && status !== "pending"));
+        const progress = isApifox ? compactApifoxProgress(step.progress || []) : step.progress;
+        const deploymentMilestones = deploymentLog ? (task.result?.deploymentLogID
+          ? (step.outputMilestones?.length ? step.outputMilestones : [step.activity].filter(Boolean))
+          : [...new Set([...(progress || []).map((entry) => entry.label), ...(step.outputMilestones || [])])]) : [];
+        const apifoxOverview = isApifox ? apifoxReleaseOverview(task) : null;
+        const gitOverview = isGit ? gitReleaseOverview(task) : [];
+        const activity = isApifox ? progress?.at(-1)?.label || step.activity : step.activity || progress?.at(-1)?.label;
+        const summaryLines = [...gitOverview];
+        if (apifoxOverview?.summary) {
+          summaryLines.push(apifoxOverview.summary);
+        } else if (activity && !(isApifox && status === "success") && (!gitOverview.length || status !== "success")) {
+          summaryLines.push(activity);
+        }
+        const showActivity = !isGit && !isApifox && activity && !progress?.some((entry) => entry.label === activity);
+        const completedDeployment = isDeployment && status === "success";
+        const deploymentLogButton = deploymentLog ? `<button type="button" class="button release-log-button" data-open-deployment-log="${step.id}">查看详细日志</button>` : "";
+        const deploymentOverview = completedDeployment ? [
+          deploymentMilestones.filter((item) => /\bdeploy success$/.test(item))
+            .map((item) => item.replace(/^✅\s*|\s+deploy success$/g, ""))
+            .join("、"),
+          deploymentMilestones.findLast((item) => /^(钉钉通知发送|跳过钉钉通知)/.test(item)),
+          step.oneOffNotice || deploymentMilestones.findLast((item) => item.startsWith("system-tag-backfill 已交给远端后台")),
+        ] : [];
+        const detailsKey = isGit ? "git" : "apifox";
+        const progressList = progress?.length ? `<ul class="release-progress" aria-label="${escapeHTML(step.name)}执行进度">${progress.map((entry) => {
+          const entryStatus = Object.hasOwn(statuses, entry.status) ? entry.status : "pending";
+          const { label, icon } = statuses[entryStatus];
+          return `<li>
+            <span class="release-progress-icon ${entryStatus}" role="img" aria-label="${label}" title="${label}">${icon || (entryStatus === "running" ? "" : "·")}</span>
+            <span class="release-progress-label">${escapeHTML(entry.label)}</span>
+            ${entry.count > 1 ? `<span class="release-progress-count" aria-label="共 ${entry.count} 次">×${entry.count}</span>` : ""}
+          </li>`;
+        }).join("")}</ul>` : "";
+        return `<li class="release-step">
+          <div class="release-step-heading">
+            <span class="release-step-icon ${status}" aria-hidden="true">${icon}</span>
+            <div><strong>${escapeHTML(step.name)}</strong>${status !== "failed" || isGit ? `<span class="release-step-status ${status}">${label}</span>` : ""}</div>
+          </div>
+          ${completedDeployment ? `<div class="release-node-summary">
+            <p class="release-step-activity">${deploymentOverview[0] ? `${escapeHTML(deploymentOverview[0])} 已部署` : "构建与部署完成"}</p>
+            ${deploymentOverview.slice(1).filter(Boolean).map((line) => `<p class="release-step-activity">${escapeHTML(line)}</p>`).join("")}
+            ${deploymentMilestones.length || progressList || deploymentLogButton ? `<details class="release-node-details" data-release-details="deployment" ${releaseDetailsOpen.has("deployment") ? "open" : ""}>
+              <summary>执行明细</summary>
+              ${deploymentMilestones.length ? `<ul class="release-deployment-milestones">${deploymentMilestones.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul>` : progressList}
+              ${deploymentLogButton}
+            </details>` : ""}
+          </div>` : isGit || isApifox ? summaryLines.length || progressList || apifoxOverview?.endpoints?.length ? `<div class="release-node-summary">
+            ${summaryLines.map((line) => `<p class="release-step-activity">${escapeHTML(line)}</p>`).join("")}
+            ${progressList || apifoxOverview?.endpoints?.length ? `<details class="release-node-details" data-release-details="${detailsKey}" ${releaseDetailsOpen.has(detailsKey) ? "open" : ""}>
+              <summary>执行明细</summary>
+              ${apifoxOverview?.endpoints?.length ? `<ul class="release-endpoints" aria-label="已更新接口">${apifoxOverview.endpoints.map((endpoint) => `<li><strong>${escapeHTML(endpoint.method)} ${escapeHTML(endpoint.path)}</strong>${endpoint.summary ? `<span>${escapeHTML(endpoint.summary)}</span>` : ""}</li>`).join("")}</ul>` : ""}
+              ${progressList}
+            </details>` : ""}
+          </div>` : "" : deploymentLog ? "" : `${showActivity ? `<p class="release-step-activity">${escapeHTML(activity)}</p>` : ""}${progressList}`}
+          ${deploymentLog && !completedDeployment ? `
+            ${deploymentMilestones.length ? `<ul class="release-deployment-milestones">${deploymentMilestones.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul>` : ""}
+            ${deploymentLogButton}` : ""}
+          ${status === "failed" ? `<p class="release-step-error">${escapeHTML(step.error || "发布步骤执行失败")}</p>` : ""}
+        </li>`;
+      }).join("")}</ol>` : '<p class="task-sub">等待发布步骤初始化</p>'}
+      ${renderConflictReview(task)}
+      ${renderDeploymentRepair(task, releaseDetailsOpen)}
+      ${canChooseDeployment ? renderDeploymentControls(task) : ""}
+      ${canRetry || canSkipReleaseStep ? `<div class="result-action-buttons">
+        ${canRetry ? '<button type="button" class="button primary" data-approval="retry">重试失败步骤</button>' : ""}
+        ${canSkipReleaseStep ? `<button type="button" class="button" id="skipReleaseStep" data-step-id="${escapeHTML(currentReleaseStep.id)}" data-step-name="${escapeHTML(currentReleaseStep.name)}" ${isCodexActive() ? "disabled" : ""}>跳过当前步骤</button>` : ""}
+      </div>` : ""}
+    </div>
+  </details>`;
+}
+
+let releaseStepsObserver;
+
+function syncReleaseCardHeights(steps) {
+  releaseStepsObserver?.disconnect();
+  releaseStepsObserver = null;
+  if (!steps) return;
+  let previousWidth = -1;
+  const updateBaseline = () => {
+    const width = steps.clientWidth;
+    if (width === previousWidth) return;
+    previousWidth = width;
+    if (!width) return;
+    steps.classList.add("measuring-release-steps");
+    const height = Math.max(...[...steps.children].map((card) => card.getBoundingClientRect().height));
+    steps.style.setProperty("--release-collapsed-card-height", `${height}px`);
+    steps.classList.remove("measuring-release-steps");
+  };
+  updateBaseline();
+  releaseStepsObserver = new ResizeObserver(updateBaseline);
+  releaseStepsObserver.observe(steps);
+}
+
 function renderWorkspace({ entering = false } = {}) {
   const task = state.selected;
   if (!task) return;
+  const inRelease = task.phase === "release" || (task.phase === "done" && task.result?.releaseStatus === "success");
+  const workspacePhase = inRelease ? "release" : task.phase;
   const selectedCodexMode = selectedWorkMode(task);
   const inPlan = displayPhase(task.phase) === "plan";
   const canChooseMode = (inPlan || task.phase === "development" || task.phase === "dev_review") && !isArchived(task);
@@ -1426,8 +1965,15 @@ function renderWorkspace({ entering = false } = {}) {
   const centerScrollTop = sameWorkspace ? previousCenter.scrollTop : 0;
   const centerWasAtBottom = sameWorkspace && previousCenter.scrollHeight > previousCenter.clientHeight &&
     previousCenter.scrollHeight - previousCenter.clientHeight - centerScrollTop < 16;
-  const conversationOpen = !sameWorkspace || !previousCenter.querySelector(".conversation-panel")?.classList.contains("is-collapsed");
+  const enteringDevelopment = task.phase === "development" && previousCenter?.dataset.phase !== "development";
+  const conversationOpen = enteringDevelopment ? true : inRelease && (!sameWorkspace || previousCenter?.dataset.phase !== "release")
+    ? false
+    : !sameWorkspace || !previousCenter.querySelector(".conversation-panel")?.classList.contains("is-collapsed");
   const previousResults = $(".task-results");
+  const previousReleasePanel = sameWorkspace ? previousCenter.querySelector(".release-panel") : null;
+  const releaseOpen = previousReleasePanel?.open ?? true;
+  const releaseDetailsOpen = new Set(Array.from(previousReleasePanel?.querySelectorAll("[data-release-details][open]") || [],
+    (details) => details.dataset.releaseDetails));
   const resultsOpen = sameWorkspace && previousResults?.dataset.phase === task.phase ? previousResults.open : undefined;
   const currentPlanOpen = resultsOpen === undefined ? true : previousResults.querySelector(".result-original-plan")?.open ?? true;
   const detailsOpen = $(".workspace-details")?.classList.contains("is-open");
@@ -1436,19 +1982,31 @@ function renderWorkspace({ entering = false } = {}) {
   const conversationTop = previousList && previousList.scrollHeight - previousList.clientHeight - previousList.scrollTop >= 16
     ? previousList.scrollTop : null;
   const currentIndex = phases.indexOf(displayPhase(task.phase));
-  const phaseSteps = phases.map((phase, index) => `<div class="phase-step ${index < currentIndex ? "done" : index === currentIndex ? "active" : ""}">
-    <span class="num">${index < currentIndex ? "✓" : index + 1}</span>${phaseLabels[phase]}
-  </div>${index < phases.length - 1 ? '<div class="phase-line"></div>' : ""}`).join("");
+  const repairFlow = task.result?.deploymentRepairPendingReview || task.result?.deploymentRepairReviewSkipped;
+  const completed = isCompleted(task);
+  const skippedReviewPhases = ["code_review", "risk_review"];
+  const visiblePhases = repairFlow && !completed ? phases.filter((phase) => !skippedReviewPhases.includes(phase)) : phases;
+  const phaseSteps = visiblePhases.map((phase, index) => {
+    const done = completed || phases.indexOf(phase) < currentIndex;
+    return `<div class="phase-step ${done ? "done" : phase === displayPhase(task.phase) ? "active" : ""}">
+      <span class="num">${done ? "✓" : index + 1}</span>${phaseLabels[phase]}
+    </div>${index < visiblePhases.length - 1 ? '<div class="phase-line"></div>' : ""}`;
+  }).join("");
 
-  const blocker = task.status === "release_failed"
-    ? `<div class="error-banner">发布步骤已暂停：${escapeHTML(task.result?.releaseSteps?.find((step) => step.status === "failed")?.error || "请检查发布配置" )}</div>`
-    : task.status === "persistence_error"
-      ? '<div class="error-banner">任务状态未能可靠保存。请检查 MySQL 后重新加载任务。</div>' : "";
+  const blocker = task.status === "persistence_error"
+    ? '<div class="error-banner">任务状态未能可靠保存。请检查 MySQL 后重新加载任务。</div>' : "";
   const archivedNotice = isArchived(task)
     ? '<div class="archive-notice">任务已归档。Codex 会话没有停止；恢复任务后可以继续操作。</div>' : "";
-  const canConfigureCodex = !isArchived(task) && ["plan", "development", "dev_review"].includes(displayPhase(task.phase)) &&
+  const releaseChatAvailable = canDiscussRelease(task);
+  const completedChat = releaseChatAvailable && task.phase === "done";
+  if (!releaseChatAvailable && state.discussionFullAccessTaskID === task.id) state.discussionFullAccessTaskID = null;
+  const accessControl = releaseChatAvailable
+    ? '<button type="button" class="composer-option discussion-access-button" id="discussionAccess" title="切换当前任务会话的工具权限">只读权限</button>'
+    : '<span class="composer-option" title="Codex 拥有本机进程权限，工具执行无需审批">完全访问</span>';
+  const canConfigureCodex = releaseChatAvailable || (!isArchived(task) &&
+    ["plan", "development", "dev_review", "risk_review"].includes(displayPhase(task.phase)) &&
     !["persistence_error", "release_failed"].includes(task.status) &&
-    (task.status !== "needs_review" || task.phase === "development");
+    (task.status !== "needs_review" || task.phase === "development"));
   const gated = !canConfigureCodex || (inPlan && Boolean(task.approval) && selectedCodexMode === "plan" && !deferredPlanApproval(task));
   const events = (task.events || []).map((event) => {
     const icon = runtimeEventIcon(event);
@@ -1464,46 +2022,62 @@ function renderWorkspace({ entering = false } = {}) {
   const fastTier = fastServiceTier(model);
   const fastActive = Boolean(fastTier) && state.speedMode === "priority";
   const modelPicker = modelPickerHTML(model, !canConfigureCodex || state.codexModelsLoading || !state.codexModels.length);
+  const inRiskReview = task.phase === "risk_review";
+  const canRequestRevision = task.phase === "dev_review" && !isArchived(task);
+  const canReviewRisks = inRiskReview && !isArchived(task);
+  const risks = task.result?.risks || [];
+  const pendingRisks = risks.filter(isPendingRisk);
+  const riskDrafts = state.riskDrafts.get(task.id);
+  const riskSubmit = riskSubmitState(pendingRisks, riskDrafts);
+  const riskControlsDisabled = task.status === "running" || task.codexActive || isCodexActive() || state.submittingApproval === task.id;
   const developmentReport = task.result?.developmentReport;
   const currentPlan = task.result?.approvedPlan || task.result?.summary;
-  const result = `<details class="workspace-panel task-results" data-phase="${escapeHTML(task.phase)}"><summary class="panel-title">任务结果与审核</summary><div class="panel-body result-summary">
-    ${task.result?.developmentSummary ? `<p><strong>开发总结：</strong>${escapeHTML(task.result.developmentSummary)}</p>` : ""}
-    ${developmentReport?.implementation ? `<div class="result-plan"><strong>当前实现</strong><div class="conversation-text">${renderMarkdown(developmentReport.implementation)}</div></div>` : ""}
-    ${developmentReport?.checks?.length ? `<div><strong>本轮验证</strong><ul>${developmentReport.checks.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul></div>` : ""}
-    ${developmentReport?.limitations?.length ? `<div><strong>已知限制</strong><ul>${developmentReport.limitations.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul></div>` : ""}
-    ${task.result?.reviewSummary ? `<p><strong>Review：</strong>${escapeHTML(task.result.reviewSummary)}</p>` : ""}
-    ${(task.result?.changes || []).length ? `<div><strong>改动</strong><ul>${task.result.changes.map((item) => `<li>${escapeHTML(item.file)}：${escapeHTML(item.summary)}</li>`).join("")}</ul></div>` : ""}
+  const result = inRelease ? renderReleasePanel(task, releaseOpen, releaseDetailsOpen) : `<details class="workspace-panel task-results" data-phase="${escapeHTML(task.phase)}"><summary class="panel-title">${inRiskReview ? "CR结果与审核" : "任务结果与审核"}</summary><div class="panel-body result-summary">
+    ${!inRiskReview && task.result?.developmentSummary ? `<p><strong>开发总结：</strong>${escapeHTML(task.result.developmentSummary)}</p>` : ""}
+    ${!inRiskReview && developmentReport?.implementation ? `<div class="result-plan"><strong>当前实现</strong><div class="conversation-text">${renderMarkdown(developmentReport.implementation, { hideResultHeadings: true })}</div></div>` : ""}
+    ${!inRiskReview && developmentReport?.checks?.length ? `<div><strong>本轮验证</strong><ul>${developmentReport.checks.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul></div>` : ""}
+    ${!inRiskReview && developmentReport?.limitations?.length ? `<div><strong>已知限制</strong><ul>${developmentReport.limitations.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul></div>` : ""}
+    ${task.result?.reviewSummary ? `<div class="result-plan"><strong>Code Review 报告</strong><div class="conversation-text">${renderMarkdown(task.result.reviewSummary)}</div></div>` : ""}
+    ${!inRiskReview && (task.result?.changes || []).length ? `<div><strong>改动</strong><ul>${task.result.changes.map((item) => `<li>${escapeHTML(item.file)}：${escapeHTML(item.summary)}</li>`).join("")}</ul></div>` : ""}
     ${(task.result?.checks || []).length ? `<div><strong>检查结果</strong><ul>${task.result.checks.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul></div>` : ""}
-    ${(task.result?.risks || []).length ? `<div><strong>风险与处置</strong>${task.result.risks.map((risk) => `<article class="risk-card"><b>${escapeHTML(risk.title)} · ${escapeHTML(risk.category)}</b><p>${escapeHTML(risk.location)}：${escapeHTML(risk.impact)}</p><p>建议：${escapeHTML(risk.suggestion)} · 状态：${escapeHTML(risk.status || "pending")}</p>${task.phase === "risk_review" && !isArchived(task) && risk.status !== "accepted" && risk.status !== "fixed" ? `<textarea id="riskComment-${escapeHTML(risk.id)}" rows="2" placeholder="整改意见（整改时必填）">${escapeHTML(state.riskDrafts[risk.id] || "")}</textarea><div class="modal-actions"><button class="button" data-risk-action="fix" data-risk-id="${escapeHTML(risk.id)}">整改</button><button class="button" data-risk-action="accept" data-risk-id="${escapeHTML(risk.id)}">接受风险</button></div>` : ""}</article>`).join("")}</div>` : ""}
-    ${task.phase === "risk_review" && !isArchived(task) ? '<button class="button primary" data-approval="confirm">确认风险并开始发布</button>' : ""}
-    ${task.phase === "release" && (task.result?.releaseSteps || []).length ? `<div><strong>发布步骤</strong><ul>${task.result.releaseSteps.map((step) => `<li>${escapeHTML(step.name)}：${escapeHTML(step.status)}${step.error ? `（${escapeHTML(step.error)}）` : ""}</li>`).join("")}</ul></div>` : ""}
-    ${task.phase === "release" && task.status === "release_failed" && !isArchived(task) ? '<button class="button primary" data-approval="retry">重试失败步骤</button>' : ""}
+    ${risks.length && !task.result?.deploymentRepairPendingReview ? `<div><strong>风险与处置</strong>${risks.map((risk) => renderRiskCard(
+      risk, canReviewRisks && isPendingRisk(risk), riskDrafts?.get(risk.id), riskControlsDisabled
+    )).join("")}</div>` : ""}
+    ${canReviewRisks ? `<div class="result-action-buttons risk-review-actions">
+      ${pendingRisks.length
+        ? `<button type="button" class="button primary result-accept ${riskSubmit.alignLeft ? "risk-fix-button" : ""}" id="submitRiskDecisions" ${riskControlsDisabled || !riskSubmit.enabled ? "disabled" : ""}>${riskSubmit.label}</button>`
+        : `<button type="button" class="button primary result-accept" data-approval="confirm" ${riskControlsDisabled ? "disabled" : ""}>确认风险并开始发布</button>`}
+    </div>` : ""}
     ${task.result?.report ? `<details><summary>完整执行报告</summary><pre>${escapeHTML(JSON.stringify(task.result.report, null, 2))}</pre></details>` : ""}
-    ${currentPlan ? `<details class="result-original-plan" ${currentPlanOpen ? "open" : ""}><summary>当前方案</summary><div class="conversation-text">${renderMarkdown(currentPlan)}</div></details>` : ""}
-    ${task.phase === "dev_review" && !isArchived(task) ? `<div class="result-actions">
+    ${!inRiskReview && currentPlan ? (task.result?.deploymentRepairPendingReview
+      ? `<div class="conversation-text">${renderMarkdown(currentPlan, { hideResultHeadings: true, hidePlanTitle: true })}</div>`
+      : `<details class="result-original-plan" ${currentPlanOpen ? "open" : ""}><summary>当前方案</summary><div class="conversation-text">${renderMarkdown(currentPlan, { hideResultHeadings: true, hidePlanTitle: true })}</div></details>`) : ""}
+    ${canRequestRevision ? `<div class="result-actions">
       <form id="developmentRevisionForm" class="result-revision-form">
         <label for="developmentRevisionInput">修改意见</label>
         <textarea id="developmentRevisionInput" rows="3" required placeholder="填写本轮需要修改的内容">${escapeHTML(state.revisionDrafts.get(task.id) || "")}</textarea>
       </form>
       <div class="result-action-buttons">
-        <button type="button" class="button primary result-accept" data-approval="accept">验收并启动 Code Review</button>
+        <button type="button" class="button primary result-accept" data-approval="accept">${task.result?.deploymentRepairPendingReview ? "验收并开始自动发布" : "验收并启动 Code Review"}</button>
         <button type="submit" id="submitDevelopmentRevision" form="developmentRevisionForm" class="button result-accept">确认修改意见</button>
       </div>
     </div>` : ""}
   </div></details>`;
   const resultVisible = currentIndex > phases.indexOf("development");
 
-  $("#workspace").innerHTML = `<div class="workspace-head"><div class="workspace-heading"><h2>${escapeHTML(task.title)}</h2><p>${escapeHTML(task.repositoryPath)}</p></div><div class="workspace-actions"><button type="button" class="button" id="releaseSessionLock" title="关闭当前任务的 Codex 会话并释放写入锁" ${!task.codexThreadId || task.codexActive || isCodexActive() ? "disabled" : ""}>释放会话写入锁</button><button type="button" class="button refresh-workspace-button" id="refreshWorkspace" aria-label="${state.refreshingTaskID === task.id ? "刷新中" : "刷新"}" title="${state.refreshingTaskID === task.id ? "刷新中" : "刷新"}" ${state.refreshingTaskID === task.id ? "disabled" : ""}><span class="refresh-icon ${state.refreshingTaskID === task.id ? "is-spinning" : ""}" aria-hidden="true">↻</span></button><button type="button" class="button" id="toggleWorkspaceDetails" aria-expanded="false" aria-controls="workspaceDetails">运行事件</button><button class="button ${isArchived(task) ? "" : "archive-button"}" id="toggleArchive">${isArchived(task) ? "恢复任务" : "归档任务"}</button></div></div><div class="phasebar">${phaseSteps}</div>${archivedNotice}
+  $("#workspace").innerHTML = `<div class="workspace-head"><div class="workspace-heading"><h2>${escapeHTML(task.title)}</h2><p>${escapeHTML(task.repositoryPath)}</p></div><div class="workspace-actions"><button type="button" class="button" id="releaseSessionLock" title="关闭当前任务的 Codex 会话并释放写入锁" ${!task.codexThreadId || task.codexActive || isCodexActive() ? "disabled" : ""}>释放会话写入锁</button><button type="button" class="button refresh-workspace-button" id="refreshWorkspace" aria-label="刷新" title="刷新"><span class="refresh-icon" aria-hidden="true">↻</span></button><button type="button" class="button" id="toggleWorkspaceDetails" aria-expanded="false" aria-controls="workspaceDetails">运行事件</button><button class="button ${isArchived(task) ? "" : "archive-button"}" id="toggleArchive">${isArchived(task) ? "恢复任务" : "归档任务"}</button></div></div><div class="phasebar">${phaseSteps}</div>${archivedNotice}
     <div class="workspace-grid"><div><div id="approvalSlot">${blocker}</div>${resultVisible ? result : ""}
       <section class="workspace-panel conversation-panel ${conversationOpen ? "" : "is-collapsed"}"><button type="button" class="panel-title conversation-toggle" aria-controls="conversationBody" aria-expanded="${conversationOpen}">Codex 会话</button><div id="conversationUsageNotice" class="conversation-usage-notice" role="status" hidden>${usageLimitMessage}</div><div class="panel-body conversation-list" id="conversationBody">
         ${state.conversationError ? `<div class="form-error">无法从 Codex 读取会话：${escapeHTML(state.conversationError)}</div>` : '<div class="task-sub">会话中暂无消息</div>'}
       </div></section>
-      <div class="composer"><div class="attachment-list">${state.attachments.map((image, index) => `<span class="attachment-chip"><img src="${image.dataURL}" alt="${escapeHTML(image.name)}"><button type="button" data-remove-attachment="${index}" aria-label="移除图片">×</button></span>`).join("")}</div><textarea id="messageInput" required placeholder="${isArchived(task) ? "请先恢复任务再继续会话" : task.phase === "development" ? "Codex 执行中，可发送补充要求或引导…" : "继续向 Codex 提交任务指令…"}" ${gated ? "disabled" : ""}>${escapeHTML(state.draft)}</textarea>
-      <div class="composer-settings"><div class="composer-add-wrap"><button type="button" class="composer-plus" id="toggleAttachmentMenu" aria-label="更多选项" ${gated ? "disabled" : ""}>＋</button>${state.attachmentMenuOpen ? '<div class="attachment-menu"><button type="button" id="chooseImage">选择图片</button></div>' : ""}</div><input id="fileInput" type="file" accept="image/*" multiple hidden><span class="composer-option" title="Codex 拥有本机进程权限，工具执行无需审批">完全访问</span>${modeControl}<span class="composer-separator"></span>${modelPicker}<button type="button" id="toggleSpeed" class="speed-button ${fastActive ? "active" : ""}" aria-pressed="${fastActive}" title="${fastTier ? `${fastModeDescription(fastTier)}下一轮生效。` : "当前模型不支持快速模式"}" ${!canConfigureCodex || state.codexModelsLoading || !fastTier ? "disabled" : ""}><span aria-hidden="true">${fastActive ? "⚡" : "◷"}</span><span>${fastActive ? "快速" : "普通"}</span></button><button class="button primary" id="sendMessage" aria-label="发送消息" ${gated ? "disabled" : ""}>↑</button></div></div>
+      <div class="composer"><div class="attachment-list">${state.attachments.map((image, index) => `<span class="attachment-chip"><img src="${image.dataURL}" alt="${escapeHTML(image.name)}"><button type="button" data-remove-attachment="${index}" aria-label="移除图片">×</button></span>`).join("")}</div><textarea id="messageInput" required placeholder="${isArchived(task) ? "请先恢复任务再继续会话" : completedChat ? "向 Codex 提问，或说明需要修复的问题…" : releaseChatAvailable ? "向 Codex 询问当前发布情况…" : task.phase === "development" ? "Codex 执行中，可发送补充要求或引导…" : "继续向 Codex 提交任务指令…"}" ${gated ? "disabled" : ""}>${escapeHTML(state.draft)}</textarea>
+      <div class="composer-settings"><div class="composer-add-wrap"><button type="button" class="composer-plus" id="toggleAttachmentMenu" aria-label="更多选项" ${gated ? "disabled" : ""}>＋</button>${state.attachmentMenuOpen ? '<div class="attachment-menu"><button type="button" id="chooseImage">选择图片</button></div>' : ""}</div><input id="fileInput" type="file" accept="image/*" multiple hidden>${accessControl}${modeControl}<span class="composer-separator"></span>${modelPicker}<button type="button" id="toggleSpeed" class="speed-button ${fastActive ? "active" : ""}" aria-pressed="${fastActive}" title="${fastTier ? `${fastModeDescription(fastTier)}下一轮生效。` : "当前模型不支持快速模式"}" ${!canConfigureCodex || state.codexModelsLoading || !fastTier ? "disabled" : ""}><span aria-hidden="true">${fastActive ? "⚡" : "◷"}</span><span>${fastActive ? "快速" : "普通"}</span></button><button class="button primary" id="sendMessage" aria-label="发送消息" ${gated ? "disabled" : ""}>↑</button></div></div>
     </div><aside class="workspace-details" id="workspaceDetails"><section class="workspace-panel event-side-card"><div class="panel-title event-panel-title"><span>运行事件</span><time>${escapeHTML(latestEventTime)}</time></div><div class="panel-body timeline event-scrollbox">${events || '<div class="task-sub">暂无运行事件</div>'}</div></section></aside></div>`;
 
   renderConversationUsageNotice();
   const workspace = $("#workspace");
+  workspace.dataset.phase = workspacePhase;
+  workspace.dataset.releaseChat = String(releaseChatAvailable);
   const composer = workspace.querySelector(".composer");
   const resizeHandle = document.createElement("div");
   resizeHandle.className = "composer-resize-handle";
@@ -1545,9 +2119,10 @@ function renderWorkspace({ entering = false } = {}) {
   const center = document.createElement("div");
   center.className = "workspace-center";
   center.dataset.taskId = task.id;
+  center.dataset.phase = workspacePhase;
   const grid = workspace.querySelector(".workspace-grid");
   const taskResults = grid.querySelector(".task-results");
-  if (taskResults) taskResults.open = resultsOpen ?? (sameWorkspace && ["dev_review", "risk_review", "release"].includes(task.phase));
+  if (taskResults) taskResults.open = resultsOpen ?? (sameWorkspace && ["dev_review", "risk_review"].includes(task.phase));
   const details = grid.querySelector(".workspace-details");
   const header = document.createElement("div");
   header.className = "workspace-header";
@@ -1556,6 +2131,16 @@ function renderWorkspace({ entering = false } = {}) {
   grid.remove();
   header.append(...workspace.childNodes);
   workspace.append(header, center, composer, details);
+  // Live release updates rebuild the cards. Keep their spinners on the same document clock.
+  center.querySelectorAll(".release-step-icon.running, .release-progress-icon.running").forEach((icon) => {
+    icon.getAnimations().forEach((animation) => {
+      if (animation.animationName === "task-running-spin") animation.startTime = 0;
+    });
+  });
+  syncReleaseCardHeights(center.querySelector(".release-steps"));
+  if (releaseChatAvailable) {
+    composer.style.marginInlineEnd = `${center.offsetWidth - center.clientWidth}px`;
+  }
   let previousResultsOpen = taskResults?.open;
   taskResults?.addEventListener("toggle", () => {
     if (taskResults.open === previousResultsOpen) return;
@@ -1573,6 +2158,7 @@ function renderWorkspace({ entering = false } = {}) {
     const collapsed = panel.classList.toggle("is-collapsed");
     conversationToggle.setAttribute("aria-expanded", String(!collapsed));
     if (!collapsed) renderConversation(true);
+    else if (inRelease) center.scrollTop = 0;
   });
   gitExplorer.setTask(task);
   const detailsButton = $("#toggleWorkspaceDetails");
@@ -1595,8 +2181,21 @@ function renderWorkspace({ entering = false } = {}) {
   });
   $("#sendMessage").dataset.gated = String(gated);
   $("#messageInput").dataset.phaseGated = String(gated);
+  $("#discussionAccess")?.addEventListener("click", async () => {
+    if (state.discussionFullAccessTaskID === task.id) {
+      state.discussionFullAccessTaskID = null;
+    } else {
+      const confirmed = await confirmNearButton("#discussionAccess", "为当前任务会话开启完全访问？", "Codex 可以通过 SSH 访问测试服，并使用本机和远端账号权限。此设置在手动关闭或离开任务时清除。", "开启完全访问");
+      if (!confirmed || state.selected?.id !== task.id || !canDiscussRelease(state.selected) || isCodexActive() || state.sendingMessage) return;
+      state.discussionFullAccessTaskID = task.id;
+    }
+    renderWorkspace();
+    $("#discussionAccess")?.focus();
+  });
   renderConversation(false, conversationTop);
-  if (resultsOpen) center.scrollTop = centerWasAtBottom ? center.scrollHeight : centerScrollTop;
+  if (resultsOpen || (inRelease && previousReleasePanel)) {
+    center.scrollTop = centerWasAtBottom ? center.scrollHeight : centerScrollTop;
+  }
   $("#toggleSpeed")?.addEventListener("click", async () => {
     const taskID = state.selected?.id;
     const nextMode = state.speedMode === "priority" ? "default" : "priority";
@@ -1611,7 +2210,8 @@ function renderWorkspace({ entering = false } = {}) {
     button.setAttribute("aria-pressed", String(active));
     button.innerHTML = `<span aria-hidden="true">${active ? "⚡" : "◷"}</span><span>${active ? "快速" : "普通"}</span>`;
   });
-  $("#sendMessage")?.addEventListener("click", () => isCodexActive() ? stopCodex() : sendMessage());
+  const sendButton = $("#sendMessage");
+  bindRequestClick(sendButton, () => isCodexActive() ? stopCodex() : sendMessage(), `${task.id}:send-message`);
   $("#toggleAttachmentMenu")?.addEventListener("click", () => { state.attachmentMenuOpen = !state.attachmentMenuOpen; renderWorkspace(); });
   $("#chooseImage")?.addEventListener("click", () => { state.attachmentMenuOpen = false; $("#fileInput")?.click(); });
   $("#fileInput")?.addEventListener("change", (event) => {
@@ -1638,36 +2238,150 @@ function renderWorkspace({ entering = false } = {}) {
   $("#messageInput")?.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
-      sendMessage();
+      void runButtonRequest(sendButton, () => sendMessage());
     }
   });
-  $("#workspace").querySelectorAll("[id^='riskComment-']").forEach((textarea) => textarea.addEventListener("input", () => { state.riskDrafts[textarea.id.slice("riskComment-".length)] = textarea.value; }));
+  $("#workspace").querySelectorAll("[data-risk-accept]:enabled").forEach((button) => {
+    const riskID = button.dataset.riskAccept;
+    const comment = document.getElementById(`riskComment-${riskID}`);
+    const adopt = button.parentElement.querySelector("[data-adopt-risk-suggestion]");
+    const saveDraft = (accepted) => {
+      const drafts = state.riskDrafts.get(task.id) || new Map();
+      drafts.set(riskID, { accepted, comment: comment.value });
+      state.riskDrafts.set(task.id, drafts);
+      const submit = $("#submitRiskDecisions");
+      const next = riskSubmitState(pendingRisks, drafts);
+      submit.textContent = next.label;
+      submit.classList.toggle("risk-fix-button", next.alignLeft);
+      submit.disabled = riskControlsDisabled || !next.enabled;
+    };
+    button.addEventListener("click", () => {
+      const accepted = button.getAttribute("aria-pressed") !== "true";
+      button.setAttribute("aria-pressed", String(accepted));
+      button.textContent = accepted ? "已接受风险" : "接受风险";
+      comment.hidden = accepted;
+      if (adopt) adopt.hidden = accepted;
+      saveDraft(accepted);
+    });
+    adopt?.addEventListener("click", () => {
+      comment.value = pendingRisks.find((risk) => risk.id === riskID).suggestion;
+      saveDraft(false);
+      comment.focus();
+    });
+    comment.addEventListener("input", () => saveDraft(false));
+  });
+  bindRequestClick($("#submitRiskDecisions"), sendRiskDecisions, `${task.id}:risk-decisions`);
   const revisionForm = $("#developmentRevisionForm");
   const revisionInput = $("#developmentRevisionInput");
   revisionInput?.addEventListener("input", () => {
     state.revisionDrafts.set(task.id, revisionInput.value);
     revisionInput.setCustomValidity("");
   });
+  const revisionButton = $("#submitDevelopmentRevision");
+  trackRequestButton(revisionButton, `${task.id}:development-revision`);
   revisionForm?.addEventListener("submit", (event) => {
     event.preventDefault();
-    void sendMessage({ revision: true });
+    void runButtonRequest(revisionButton, () => sendMessage({ revision: true }));
   });
-  $("#workspace").querySelectorAll("[data-approval]").forEach((button) => button.addEventListener("click", () => sendApproval(button.dataset.approval)));
-  $("#workspace").querySelectorAll("[data-risk-action]").forEach((button) => button.addEventListener("click", () => sendRiskAction(button.dataset.riskAction, button.dataset.riskId)));
-  $("#releaseSessionLock")?.addEventListener("click", async () => {
-    const button = $("#releaseSessionLock");
-    if (!button || button.disabled || !state.selected?.id) return;
-    button.disabled = true;
+  $("#releaseDeploymentArgs")?.addEventListener("input", (event) => {
+    event.target.setCustomValidity("");
+    state.deploymentDrafts.set(task.id, event.target.value);
+    $('[data-approval="deploy_with_args"]').disabled = !event.target.value.trim();
+  });
+  const repairInput = $("#deploymentRepairInput");
+  repairInput?.addEventListener("input", () => {
+    repairInput.setCustomValidity("");
+    state.deploymentRepairDrafts.set(task.id, repairInput.value);
+  });
+  $("#adoptDeploymentRepair")?.addEventListener("click", () => {
+    repairInput.value = task.deploymentFailure.suggestion;
+    repairInput.dispatchEvent(new Event("input"));
+    repairInput.focus();
+  });
+  const repairForm = $("#deploymentRepairForm");
+  const repairButton = repairForm?.querySelector('button[type="submit"]');
+  trackRequestButton(repairButton, `${task.id}:fix-deployment`);
+  repairForm?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const comment = repairInput.value.trim();
+    if (!comment) {
+      repairInput.setCustomValidity("请填写修复意见或采纳建议");
+      repairInput.reportValidity();
+      return;
+    }
+    void runButtonRequest(repairButton, () => sendApproval("fix_deployment", comment));
+  });
+  const conflictForm = $("#releaseConflictForm");
+  conflictForm?.querySelectorAll("[data-conflict-path]").forEach((card) => {
+    const field = card.querySelector("textarea");
+    if (!field) return;
+    const adoptButton = card.querySelector("[data-adopt-conflict]");
+    const save = (adopted) => {
+      field.setCustomValidity("");
+      const key = releaseConflictKey(task);
+      const drafts = state.releaseConflictDrafts.get(key) || new Map();
+      drafts.set(card.dataset.conflictPath, { value: field.value, adopted });
+      state.releaseConflictDrafts.set(key, drafts);
+    };
+    field.addEventListener("input", () => save(false));
+    adoptButton.addEventListener("click", () => {
+      const adopted = adoptButton.getAttribute("aria-pressed") !== "true";
+      if (adopted) {
+        field.value = [...card.querySelectorAll(".release-conflict-suggestion > li")]
+          .map((item, index) => `${index + 1}. ${item.textContent}`).join("\n");
+      }
+      adoptButton.setAttribute("aria-pressed", String(adopted));
+      adoptButton.textContent = adopted ? "已采纳建议" : "采纳建议";
+      field.hidden = adopted;
+      save(adopted);
+      if (!adopted) field.focus();
+    });
+  });
+  const conflictButton = conflictForm?.querySelector('button[type="submit"]');
+  trackRequestButton(conflictButton, `${task.id}:resolve-conflict`);
+  conflictForm?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const opinions = [];
+    for (const card of conflictForm.querySelectorAll("[data-conflict-path]")) {
+      const field = card.querySelector("textarea");
+      if (!field.value.trim()) {
+        field.setCustomValidity("请填写冲突解决意见");
+        field.reportValidity();
+        return;
+      }
+      opinions.push(`文件 ${card.dataset.conflictPath}\n${field.value.trim()}`);
+    }
+    void runButtonRequest(conflictButton, () => sendApproval("resolve_conflict", opinions.join("\n\n")));
+  });
+  $("#workspace").querySelectorAll("[data-approval]").forEach((button) => {
+    bindRequestClick(button, () => sendApproval(button.dataset.approval), `${task.id}:approval:${button.dataset.approval}`);
+  });
+  const skipReleaseButton = $("#skipReleaseStep");
+  trackRequestButton(skipReleaseButton, `${task.id}:skip-release-step`);
+  skipReleaseButton?.addEventListener("click", async () => {
+    const { stepId, stepName } = skipReleaseButton.dataset;
+    const confirmed = await confirmNearButton("#skipReleaseStep", `跳过「${stepName}」？`,
+      "请确认你已手动完成。工作台会将此步骤标为已跳过，然后进入下一步。若这是最后一步，任务将标为已完成。",
+      "确认跳过");
+    const current = $("#skipReleaseStep");
+    if (!confirmed || state.selected?.id !== task.id || current?.dataset.stepId !== stepId || current.disabled || isCodexActive()) return;
+    void runButtonRequest(current, () => sendApproval("skip_release_step", stepName, stepId));
+  });
+  $("#workspace").querySelectorAll("[data-open-deployment-log]").forEach((button) => {
+    bindRequestClick(button, () => openDeploymentLog(task, button.dataset.openDeploymentLog), `${task.id}:deployment-log:${button.dataset.openDeploymentLog}`);
+  });
+  bindRequestClick($("#releaseSessionLock"), async () => {
     try {
-      await api(`/api/tasks/${state.selected.id}/release-session-lock`, {method:"POST"});
-      await refreshSelectedTask(state.selected.id);
+      await api(`/api/tasks/${task.id}/release-session-lock`, {method:"POST"});
+      await refreshSelectedTask(task.id);
     } catch (error) {
       alert(error.message);
-      button.disabled = false;
     }
-  });
-  $("#refreshWorkspace").addEventListener("click", refreshWorkspace);
-  $("#toggleArchive").addEventListener("click", toggleArchive);
+  }, `${task.id}:release-session-lock`);
+  bindRequestClick($("#refreshWorkspace"), refreshWorkspace, `${task.id}:refresh-workspace`);
+  const archiveButton = $("#toggleArchive");
+  trackRequestButton(archiveButton, `${task.id}:archive`);
+  archiveButton.addEventListener("click", () => void toggleArchive());
 }
 
 async function sendMessage({ revision = false } = {}) {
@@ -1687,6 +2401,9 @@ async function sendMessage({ revision = false } = {}) {
   const mode = revision ? "default" : selectedWorkMode(task);
   const approvalID = mode === "plan" && displayPhase(task.phase) === "plan" ? deferredPlanApproval(task) : "";
   const wasActive = isCodexActive();
+  const releaseChat = canDiscussRelease(task);
+  if (releaseChat && wasActive) return;
+  const discussionFullAccess = releaseChat && state.discussionFullAccessTaskID === taskID;
   sendUsageLimits.delete(taskID);
   renderConversationUsageNotice();
   state.sendingMessage = true;
@@ -1699,8 +2416,17 @@ async function sendMessage({ revision = false } = {}) {
     savePendingSteeringMessages(taskID, [...pending, pendingSteering]);
   }
   const previousReply = wasActive && !approvalID ? state.activeStreamMessage : null;
-  if (previousReply) previousReply.streaming = false;
+  if (previousReply) {
+    collapseExecutionDetails(previousReply);
+    previousReply.streaming = false;
+  }
   const optimisticMessage = appendUserMessage(message);
+  if (releaseChat) {
+    const panel = $(".conversation-panel");
+    panel?.classList.remove("is-collapsed");
+    panel?.querySelector(".conversation-toggle")?.setAttribute("aria-expanded", "true");
+    renderConversation(true);
+  }
   let continuedReply = null;
   if (wasActive && !approvalID) {
     const previousText = previousReply?.rawText || previousReply?.text || "";
@@ -1726,7 +2452,7 @@ async function sendMessage({ revision = false } = {}) {
       });
       if (state.selected?.id === taskID) state.approvalDraft = "";
     } else {
-      await api(`/api/tasks/${taskID}/messages`, { method: "POST", body: JSON.stringify({ message, mode, ...turnPreferences() }) });
+      await api(`/api/tasks/${taskID}/messages`, { method: "POST", body: JSON.stringify({ message, mode, discussionFullAccess, ...turnPreferences() }) });
     }
     if (wasActive) {
       state.sendingMessage = false;
@@ -1771,11 +2497,9 @@ async function sendMessage({ revision = false } = {}) {
   }
 }
 
-async function submitUserInput(event) {
-  event.preventDefault();
+async function submitUserInput(form) {
   const request = state.pendingUserInput;
   const taskID = state.selected?.id;
-  const form = event.currentTarget;
   if (!request || !taskID || state.answeringUserInput) return;
   const answers = {};
   for (const [index, question] of (request.questions || []).entries()) {
@@ -1822,25 +2546,52 @@ function approvalMessage(action, comment) {
     case "request_changes":
       return comment ? `修改意见：\n${comment}` : "我要求修改开发方案。";
     case "accept":
-      return "我已验收开发结果，开始 Code Review。";
+      return state.selected?.result?.deploymentRepairPendingReview
+        ? "我已验收部署修复结果，开始自动发布。" : "我已验收开发结果，开始 Code Review。";
     case "confirm":
       return "我已确认风险处理完成，开始发布。";
     case "retry":
       return "我已发起发布重试。";
+    case "skip_release_step":
+      return `我已手动完成「${comment}」，确认跳过工作台执行。`;
+    case "resolve_conflict":
+      return conflictConfirmationText;
+    case "analyze_conflict":
+      return "我已请求 Codex 分析合并冲突。";
+    case "deploy_default":
+      return "我已选择按默认方式构建与部署。";
+    case "deploy_with_args":
+      return "我已选择带启动参数构建与部署。";
+    case "fix_deployment":
+      return "我已确认部署修复意见：" + comment;
     default:
       return "我已提交审批操作。";
   }
 }
 
-async function sendApproval(action) {
+async function sendApproval(action, conflictComment, releaseStepId) {
   const taskID = state.selected.id;
   if (state.submittingApproval === taskID) return;
   const field = $("#approvalComment");
-  const comment = field?.value.trim() || "";
+  const comment = conflictComment ?? (field?.value.trim() || "");
   if (action === "request_changes" && !comment) {
     field?.setCustomValidity("请填写方案修改意见");
     field?.reportValidity();
     return;
+  }
+  let deploymentArgs;
+  if (action === "deploy_with_args") {
+    const field = $("#releaseDeploymentArgs");
+    if (!field) return;
+    try {
+      deploymentArgs = parseDeploymentArgs(field.value);
+    } catch {
+      field.setCustomValidity("请输入启动命令或参数，并检查引号是否成对");
+      field.reportValidity();
+      return;
+    }
+  } else if (action === "deploy_default") {
+    deploymentArgs = [];
   }
   const planReply = recoverablePlanReply(state.selected);
   state.submittingApproval = taskID;
@@ -1852,15 +2603,19 @@ async function sendApproval(action) {
         action,
         comment,
         planReply,
-        ...(["approve", "request_changes", "accept"].includes(action) ? turnPreferences() : {}),
+        deploymentArgs,
+        releaseStepId,
+        ...(["approve", "request_changes", "accept", "fix_deployment"].includes(action) ? turnPreferences() : {}),
       }),
     });
     if (state.selected?.id === taskID) state.approvalDraft = "";
+    if (deploymentArgs) state.deploymentDrafts.delete(taskID);
+    if (action === "fix_deployment") state.deploymentRepairDrafts.delete(taskID);
     await refreshSelectedTask(taskID);
   } catch (error) {
     if (state.selected?.id === taskID) {
       removeConversationMessage(optimisticMessage);
-      if (action === "approve") await refreshSelectedTask(taskID);
+      if (["approve", "retry", "resolve_conflict"].includes(action)) await refreshSelectedTask(taskID);
     }
     alert(error.message);
   } finally {
@@ -1869,28 +2624,35 @@ async function sendApproval(action) {
   }
 }
 
-async function sendRiskAction(action, riskId) {
-  const taskID = state.selected.id;
-  const comment = $(`#riskComment-${CSS.escape(riskId)}`)?.value.trim() || "";
-  const risk = (state.selected.result?.risks || []).find((item) => item.id === riskId);
-  const optimisticText = action === "fix"
-    ? `整改意见：\n${comment}`
-    : `我已接受风险：${risk?.title || riskId}`;
-  const optimisticMessage = appendUserMessage(optimisticText);
+async function sendRiskDecisions() {
+  const task = state.selected;
+  if (!task || state.submittingApproval === task.id) return;
+  const pendingRisks = (task.result?.risks || []).filter(isPendingRisk);
+  const drafts = state.riskDrafts.get(task.id);
+  if (!riskSubmitState(pendingRisks, drafts).enabled) return;
+  const riskDecisions = collectRiskDecisions(pendingRisks, drafts);
+  const risksByID = new Map(pendingRisks.map((risk) => [risk.id, risk]));
+  const fixes = riskDecisions.filter((decision) => decision.action === "fix").map((decision) => {
+    const risk = risksByID.get(decision.riskId);
+    return `风险 ${risk.id}：${risk.title}\n位置：${risk.location}\n影响：${risk.impact}\n整改要求：${decision.comment}`;
+  });
+
+  state.submittingApproval = task.id;
+  renderWorkspace();
+  const optimisticMessage = fixes.length ? appendUserMessage(`本轮风险整改意见：\n${fixes.join("\n\n")}`) : null;
   try {
-    await api(`/api/tasks/${taskID}/approvals`, {
+    await api(`/api/tasks/${task.id}/approvals`, {
       method: "POST",
-      body: JSON.stringify({
-        action,
-        riskId,
-        comment,
-      }),
+      body: JSON.stringify({ action: "submit_risks", riskDecisions, ...turnPreferences() }),
     });
-    delete state.riskDrafts[riskId];
-    await refreshSelectedTask(taskID);
+    state.riskDrafts.delete(task.id);
+    await refreshSelectedTask(task.id);
   } catch (error) {
-    removeConversationMessage(optimisticMessage);
+    if (state.selected?.id === task.id && optimisticMessage) removeConversationMessage(optimisticMessage);
     alert(error.message);
+  } finally {
+    if (state.submittingApproval === task.id) state.submittingApproval = null;
+    if (state.selected?.id === task.id) renderWorkspace();
   }
 }
 
@@ -1902,22 +2664,24 @@ async function toggleArchive() {
     const confirmed = await confirmNearButton("#toggleArchive", "归档这个任务？", "归档后可在已归档列表中恢复，Codex 会话不会停止。", "确认归档");
     if (!confirmed || state.selected?.id !== task.id) return;
   }
-  try {
-    await api(`/api/tasks/${task.id}/archive`, {
-      method: restoring ? "DELETE" : "POST",
-    });
-    if (restoring) {
-      await openTask(task.id);
-      return;
+  return runButtonRequest($("#toggleArchive"), async () => {
+    try {
+      await api(`/api/tasks/${task.id}/archive`, {
+        method: restoring ? "DELETE" : "POST",
+      });
+      if (restoring) {
+        await openTask(task.id);
+        return;
+      }
+      state.filter = "all";
+      document.querySelectorAll(".filter").forEach((item) => {
+        item.classList.toggle("active", item.dataset.filter === "all");
+      });
+      $("#backToTasks").click();
+    } catch (error) {
+      alert(error.message);
     }
-    state.filter = "all";
-    document.querySelectorAll(".filter").forEach((item) => {
-      item.classList.toggle("active", item.dataset.filter === "all");
-    });
-    $("#backToTasks").click();
-  } catch (error) {
-    alert(error.message);
-  }
+  });
 }
 
 let directoryListing = null;
@@ -1926,7 +2690,7 @@ async function loadDirectory(path = "") {
   const request = ++directoryRequest;
   const list = $("#directoryList");
   const error = $("#directoryError");
-  list.innerHTML = '<div class="directory-list-empty">正在读取目录…</div>';
+  if (!directoryListing) list.innerHTML = '<div class="directory-list-empty">正在读取目录…</div>';
   error.classList.add("hidden");
   try {
     const result = await api(`/api/directories?path=${encodeURIComponent(path)}`);
@@ -1950,12 +2714,12 @@ function chooseDirectory(path) {
   $("#createForm [name=repositoryPath]").focus();
 }
 
-$("#chooseDirectory").addEventListener("click", () => {
+bindRequestClick($("#chooseDirectory"), () => {
   $("#directoryDialog").showModal();
-  void loadDirectory();
+  return loadDirectory();
 });
-$("#directoryUp").addEventListener("click", () => {
-  if (directoryListing?.parent) void loadDirectory(directoryListing.parent);
+bindRequestClick($("#directoryUp"), () => {
+  if (directoryListing?.parent) return loadDirectory(directoryListing.parent);
 });
 $("#selectDirectory").addEventListener("click", () => {
   if (directoryListing?.current) chooseDirectory(directoryListing.current);
@@ -1967,7 +2731,10 @@ $("#directoryList").addEventListener("click", (event) => {
   const entry = directoryListing?.entries[index];
   if (!entry) return;
   if (select) chooseDirectory(entry.path);
-  else void loadDirectory(entry.path);
+  else {
+    trackRequestButton(enter, `directory:${entry.path}`);
+    void runButtonRequest(enter, () => loadDirectory(entry.path));
+  }
 });
 $("#closeDirectoryDialog").addEventListener("click", () => $("#directoryDialog").close());
 $("#cancelDirectory").addEventListener("click", () => $("#directoryDialog").close());
@@ -1978,13 +2745,15 @@ $("#cancelCreate").addEventListener("click", () => $("#createDialog").close());
 $("#emptyNew").addEventListener("click", () => {
   $("#createDialog").showModal();
 });
-$("#backToTasks").addEventListener("click", () => {
+bindRequestClick($("#backToTasks"), () => {
   stopConversationStream();
   setModelMenuOpen(false);
   document.body.classList.remove("workspace-active");
   gitExplorer.setTask(null);
   $("#workspacePage").classList.add("hidden"); $("#listPage").classList.remove("hidden");
-  $("#pageTitle").textContent = "开发工作流"; state.selected = null; state.draft = ""; state.approvalDraft = ""; refreshTasks();
+  $("#pageTitle").textContent = "开发工作流"; state.selected = null; state.draft = ""; state.approvalDraft = "";
+  state.discussionFullAccessTaskID = null;
+  return refreshTasks();
 });
 $("#filters").addEventListener("click", (event) => {
   const button = event.target.closest("[data-filter]"); if (!button) return;
@@ -1993,32 +2762,33 @@ $("#filters").addEventListener("click", (event) => {
   renderRows();
 });
 
-$("#createForm").addEventListener("submit", async (event) => {
+$("#createForm").addEventListener("submit", (event) => {
   event.preventDefault();
   const form = event.currentTarget, data = Object.fromEntries(new FormData(form));
   const button = $("#createSubmit"), errorBox = $("#formError");
-  button.disabled = true; button.textContent = "正在创建…"; errorBox.classList.add("hidden");
-  try {
-    const task = await api("/api/tasks", { method: "POST", body: JSON.stringify(data) });
-    $("#createDialog").close(); form.reset();
-    stopConversationStream();
-    state.selected = task;
-    state.conversation = [{
-      role: "user",
-      text: initialTaskMessage(data),
-    }];
-    state.conversationError = "";
-    showTaskWorkspace();
-    renderWorkspace();
-    startConversationStream(task.id);
-    refreshTasks();
-  } catch (error) { errorBox.textContent = error.message; errorBox.classList.remove("hidden"); }
-  finally { button.disabled = false; button.textContent = "创建并开始分析"; }
+  void runButtonRequest(button, async () => {
+    errorBox.classList.add("hidden");
+    try {
+      const task = await api("/api/tasks", { method: "POST", body: JSON.stringify(data) });
+      $("#createDialog").close(); form.reset();
+      stopConversationStream();
+      state.selected = task;
+      state.conversation = [{
+        role: "user",
+        text: initialTaskMessage(data),
+      }];
+      state.conversationError = "";
+      showTaskWorkspace();
+      renderWorkspace();
+      startConversationStream(task.id);
+      refreshTasks();
+    } catch (error) { errorBox.textContent = error.message; errorBox.classList.remove("hidden"); }
+  });
 });
 
 $("#createDialog").addEventListener("click", (event) => { if (event.target === $("#createDialog")) $("#createDialog").close(); });
 $("#openUsage").addEventListener("click", openUsageDialog);
-$("#refreshUsage").addEventListener("click", refreshAccountUsage);
+bindRequestClick($("#refreshUsage"), refreshAccountUsage);
 refreshAccountUsage();
 window.setInterval(refreshAccountUsage, usageRefreshIntervalMs);
 window.setInterval(() => {
@@ -2027,6 +2797,15 @@ window.setInterval(() => {
 }, 60 * 1000);
 $("#closeUsageDialog").addEventListener("click", () => $("#usageDialog").close());
 $("#usageDialog").addEventListener("click", (event) => { if (event.target === $("#usageDialog")) $("#usageDialog").close(); });
+const deploymentLogDialog = $("#deploymentLogDialog");
+$("#closeDeploymentLog").addEventListener("click", () => deploymentLogDialog.close());
+deploymentLogDialog.addEventListener("click", (event) => {
+  if (event.target === deploymentLogDialog) deploymentLogDialog.close();
+});
+deploymentLogDialog.addEventListener("close", () => {
+  window.clearInterval(deploymentLogView?.timer);
+  deploymentLogView = null;
+});
 refreshTasks();
 refreshStatus();
 

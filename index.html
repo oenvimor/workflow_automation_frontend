@@ -32,6 +32,13 @@
     </div>
   </form>
 </dialog>
+<dialog id="deploymentLogDialog" class="deployment-log-dialog" aria-labelledby="deploymentLogTitle">
+  <section>
+    <header><h2 id="deploymentLogTitle">构建与部署日志</h2><button type="button" class="icon-button" id="closeDeploymentLog" aria-label="关闭日志">×</button></header>
+    <p id="deploymentLogNotice" hidden></p>
+    <pre id="deploymentLogContent" tabindex="0" aria-label="实时部署明细"></pre>
+  </section>
+</dialog>
 <dialog id="usageDialog" class="usage-dialog" aria-labelledby="usageDialogTitle">
   <div class="usage-panel">
     <header class="usage-head">

@@ -1,3 +1,5 @@
+import { isButtonRequestPending, runButtonRequest, trackRequestButton } from "./request-button.js";
+
 const escapeHTML = (value = "") => String(value).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 
 export function createGitExplorer({ api, confirm }) {
@@ -14,6 +16,7 @@ export function createGitExplorer({ api, confirm }) {
   const route = (suffix = "") => `/api/tasks/${encodeURIComponent(task.id)}/git${suffix}`;
   const query = () => new URLSearchParams({ repository: selected });
   const blocked = () => busy || task?.codexActive || task?.status === "archived" || Boolean(task?.archivedAt);
+  const requestKey = (action) => `git:${task.id}:${action}`;
 
   toggle.addEventListener("click", () => {
     const open = document.body.classList.toggle("git-drawer-open");
@@ -39,7 +42,9 @@ export function createGitExplorer({ api, confirm }) {
       ${repositories.length ? `<label class="git-control-label" for="gitRepository">仓库 · ${repositories.length}</label><select id="gitRepository" ${busy || loading ? "disabled" : ""}>${repoOptions}</select>` : ""}
       ${limited ? '<div class="git-hint">仅扫描前 4 层，最多 32 个仓库；已跳过依赖与构建目录。扫描结果可能不完整。</div>' : ""}
       ${info && !loading ? repositoryHTML() : repositories.length && !loading && !error ? '<div class="git-empty">正在读取仓库状态…</div>' : ""}`;
-    host.querySelector("[data-scan]").onclick = () => scan();
+    const scanButton = host.querySelector("[data-scan]");
+    trackRequestButton(scanButton, requestKey("scan"));
+    scanButton.onclick = () => void runButtonRequest(scanButton, scan);
     host.querySelector("#gitRepository")?.addEventListener("change", (event) => {
       selected = event.target.value; info = null; error = ""; notice = "";
       sessionStorage.setItem(`workflow.gitRepository.${task.id}`, selected);
@@ -57,29 +62,44 @@ export function createGitExplorer({ api, confirm }) {
       if (approved) void operate(kind === "remote" ? "track" : "checkout", name);
       else render();
     });
-    host.querySelector("[data-fetch]")?.addEventListener("click", () => operate("fetch"));
-    host.querySelector("[data-pull]")?.addEventListener("click", async () => {
+    const fetchButton = host.querySelector("[data-fetch]");
+    const pullButton = host.querySelector("[data-pull]");
+    const pushButton = host.querySelector("[data-push]");
+    trackRequestButton(fetchButton, requestKey("fetch"));
+    trackRequestButton(pullButton, requestKey("pull"));
+    trackRequestButton(pushButton, requestKey("push"));
+    fetchButton?.addEventListener("click", () => void runButtonRequest(fetchButton, () => operate("fetch")));
+    pullButton?.addEventListener("click", async () => {
       const version = revision, repository = selected;
       const approved = await confirm("[data-pull]", "拉取当前分支？", "从上游拉取更新，仅允许快进，不会自动创建合并提交。", "拉取更新");
-      if (approved && version === revision && repository === selected) void operate("pull");
+      if (approved && version === revision && repository === selected) {
+        void runButtonRequest(host.querySelector("[data-pull]"), () => operate("pull"));
+      }
     });
-    host.querySelector("[data-push]")?.addEventListener("click", async () => {
+    pushButton?.addEventListener("click", async () => {
       const version = revision, repository = selected;
       const approved = await confirm("[data-push]", "推送本地提交？", `将当前分支领先上游的 ${info.ahead} 个提交推送到 ${info.upstream}。`, "推送提交");
-      if (approved && version === revision && repository === selected) void operate("push");
+      if (approved && version === revision && repository === selected) {
+        void runButtonRequest(host.querySelector("[data-push]"), () => operate("push"));
+      }
     });
     host.querySelector("[data-create]")?.addEventListener("click", () => {
       const form = host.querySelector(".git-create-form");
       form.classList.toggle("hidden");
       if (!form.classList.contains("hidden")) form.querySelector("input").focus({ preventScroll: true });
     });
-    host.querySelector(".git-create-form")?.addEventListener("submit", (event) => {
+    const createForm = host.querySelector(".git-create-form");
+    const createButton = createForm?.querySelector("button");
+    trackRequestButton(createButton, requestKey("create"));
+    createForm?.addEventListener("submit", (event) => {
       event.preventDefault();
       const name = event.currentTarget.elements.branch.value.trim();
-      if (name) void operate("create", name);
+      if (name) void runButtonRequest(createButton, () => operate("create", name));
     });
     host.querySelectorAll("[data-file]").forEach((button) => {
-      button.addEventListener("click", () => openDiff(info.files[Number(button.dataset.file)]));
+      const file = info.files[Number(button.dataset.file)];
+      trackRequestButton(button, requestKey(`diff:${selected}:${file.path}`));
+      button.addEventListener("click", () => void runButtonRequest(button, () => openDiff(file)));
     });
   }
 
@@ -102,7 +122,7 @@ export function createGitExplorer({ api, confirm }) {
     return `${info.upstream ? `<div class="git-hint">${escapeHTML(info.upstream)} · ↑${info.ahead} ↓${info.behind}</div>` : '<div class="git-hint">未关联上游分支</div>'}
       <select id="gitBranch" aria-label="切换分支" title="${escapeHTML(branch || "选择分支")}" ${blocked() || info.unborn ? "disabled" : ""}><option value="" selected>${escapeHTML(branch || "选择分支…")}</option>${branches}</select>
       <div class="git-actions"><button type="button" data-fetch ${blocked() || !info.hasRemote ? "disabled" : ""}>获取远程</button><button type="button" data-pull ${blocked() || !info.upstream ? "disabled" : ""}>拉取</button><button type="button" data-push ${blocked() || !info.upstream || info.ahead < 1 ? "disabled" : ""}>推送${info.ahead > 0 ? ` · ${info.ahead}` : ""}</button><button type="button" data-create ${blocked() || info.unborn ? "disabled" : ""}>新建分支</button></div>
-      <form class="git-create-form hidden"><label for="gitNewBranch">新分支名称</label><input id="gitNewBranch" name="branch" required placeholder="feature/my-change" autocomplete="off"><button type="submit" ${blocked() ? "disabled" : ""}>创建并切换</button></form>
+      <form class="git-create-form ${busy && isButtonRequestPending(requestKey("create")) ? "" : "hidden"}"><label for="gitNewBranch">新分支名称</label><input id="gitNewBranch" name="branch" required placeholder="feature/my-change" autocomplete="off"><button type="submit" ${blocked() ? "disabled" : ""}>创建并切换</button></form>
       ${task.codexActive ? '<div class="git-hint">Codex 执行期间暂停分支操作，文件改动仍可查看。</div>' : ""}
       ${busy ? '<div class="git-notice" role="status">正在执行 Git 操作…</div>' : ""}
       <div class="git-changes-heading">文件改动 <span>${info.files.length}</span></div>${groups || '<div class="git-clean">✓ 工作区干净</div>'}`;
