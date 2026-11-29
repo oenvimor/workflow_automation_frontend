@@ -420,13 +420,19 @@ body.workspace-active { height: 100dvh; overflow: hidden; }
 .release-panel[open] > summary::before { transform: rotate(90deg); }
 .release-panel:not([open]) > summary { border-bottom: 0; }
 .release-panel-body { display: grid; gap: 16px; }
+.release-round { min-width: 0; border-top: 1px solid var(--line); }
+.release-round:first-child { border-top: 0; }
+.release-round > summary { padding: 8px 0; color: var(--ink); font-size: 12px; font-weight: 600; cursor: pointer; }
+.release-history { display: grid; gap: 8px; margin: 8px 0 0; padding: 0; list-style: none; }
+.release-history > li { padding-top: 4px; border-top: 1px solid var(--line); }
+.release-history .release-progress-label { grid-column: 1 / -1; }
 .release-steps { display: flex; align-items: flex-start; gap: 12px; list-style: none; margin: 0; padding: 0 0 4px; overflow-x: auto; }
 .release-steps:not(:has(.release-node-details[open])), .release-steps.measuring-release-steps { align-items: stretch; }
 .release-steps.measuring-release-steps > .release-step { min-height: 0; }
 .release-steps.measuring-release-steps .release-node-details > :not(summary) { display: none; }
 .release-step { flex: 1 0 168px; min-width: 0; min-height: var(--release-collapsed-card-height, 0); padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-muted); }
-.release-step:has(.running) { border-color: #cfcbff; background: #f8f7ff; }
-.release-step:has(.failed) { border-color: #f1c9ca; background: #fff9f9; }
+.release-step:has(> .release-step-heading > .release-step-icon.running) { border-color: #cfcbff; background: #f8f7ff; }
+.release-step:has(> .release-step-heading > .release-step-icon.failed) { border-color: #f1c9ca; background: #fff9f9; }
 .release-step-icon { display: grid; width: 28px; height: 28px; flex: 0 0 28px; place-items: center; border: 1px solid var(--line); border-radius: 50%; background: var(--surface); color: var(--muted); font-size: 14px; font-weight: 700; }
 .release-step-icon.success { border-color: transparent; background: var(--green-bg); color: var(--green); }
 .release-step-icon.failed { border-color: transparent; background: var(--red-bg); color: var(--red); }

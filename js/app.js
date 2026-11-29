@@ -1,6 +1,7 @@
 import { createGitExplorer } from "./git.js";
 import { runButtonRequest, trackRequestButton } from "./request-button.js";
 const $ = (selector) => document.querySelector(selector);
+const discussionAccessKey = "workflow.discussionFullAccess";
 const state = {
   speedMode: localStorage.getItem("workflow.speedMode") || "default",
   tasks: [], filter: "all", selected: null, conversation: [],
@@ -8,7 +9,6 @@ const state = {
   conversationError: "", draft: "", approvalDraft: "", revisionDrafts: new Map(), riskDrafts: new Map(), deploymentRepairDrafts: new Map(),
   codexModels: [], codexDefaultModel: "", codexModelsLoading: false, selectedModel: localStorage.getItem("workflow.codexModel") || "",
   conversationStream: null, activeStreamMessage: null, pendingUserInput: null, answeringUserInput: false, sendingMessage: false, attachments: [], attachmentMenuOpen: false,
-  discussionFullAccessTaskID: null,
 };
 const gitExplorer = createGitExplorer({ api, confirm: confirmNearButton });
 function bindRequestClick(button, request, key = button?.id) {
@@ -310,15 +310,27 @@ function userInputHTML() {
     <div class="user-input-actions"><span class="user-input-error" role="alert"></span><button type="submit" class="button primary" ${state.answeringUserInput ? "disabled" : ""}>${state.answeringUserInput ? "正在提交…" : "提交选择"}</button></div></form>`;
 }
 
-function renderConversation(forceBottom = false, restoredTop = null) {
-  updateSendButton();
+function hasDiscussionFullAccess() {
+  return localStorage.getItem(discussionAccessKey) !== "false";
+}
+
+function updateDiscussionAccess() {
   const discussionAccess = $("#discussionAccess");
   if (discussionAccess) {
-    const armed = state.discussionFullAccessTaskID === state.selected?.id;
+    const armed = hasDiscussionFullAccess();
     discussionAccess.setAttribute("aria-pressed", String(armed));
     discussionAccess.textContent = armed ? "完全访问" : "只读权限";
     discussionAccess.disabled = isCodexActive() || state.sendingMessage || state.codexRestarting;
   }
+}
+
+window.addEventListener("storage", (event) => {
+  if (event.key === discussionAccessKey || event.key === null) updateDiscussionAccess();
+});
+
+function renderConversation(forceBottom = false, restoredTop = null) {
+  updateSendButton();
+  updateDiscussionAccess();
   const revisionSubmit = $("#submitDevelopmentRevision");
   if (revisionSubmit) revisionSubmit.disabled = state.sendingMessage || state.codexRestarting || Boolean(state.pendingUserInput);
   const riskConfirm = $('.task-results [data-approval="confirm"]');
@@ -949,7 +961,6 @@ function renderRows() {
 }
 
 async function openTask(id) {
-  state.discussionFullAccessTaskID = null;
   stopConversationStream();
   try {
     state.selected = await api(`/api/tasks/${id}`);
@@ -1640,6 +1651,16 @@ function releasePanelSteps(steps) {
   });
 }
 
+function savedReleaseSteps(task) {
+  return task.result?.releaseSteps?.length ? task.result.releaseSteps : task.result?.report?.releaseSteps || [];
+}
+
+function releaseStage(id) {
+  if (id === "git" || id.startsWith("git_")) return "git";
+  if (["build", "deploy", "deployment", "notify"].includes(id)) return "deployment";
+  return id;
+}
+
 function releaseConflictKey(task) {
   return JSON.stringify([task.id, task.result?.releaseConflict?.repository]);
 }
@@ -1698,11 +1719,11 @@ function compactApifoxProgress(entries) {
   return [...groups.values()].map((entry) => ({ ...entry, label: shortLabels.get(entry.label) || entry.label }));
 }
 
-function apifoxReleaseOverview(task) {
-  const step = task.result?.releaseSteps?.find((item) => item.id === "update_apifox");
+function apifoxReleaseOverview(task, historical) {
+  const step = savedReleaseSteps(task).find((item) => item.id === "update_apifox");
   if (step?.status !== "success") return null;
   if (step.summary) return { summary: step.summary, endpoints: step.endpoints || [] };
-  if (state.conversationLoading) return null;
+  if (historical || state.conversationLoading) return null;
 
   // Older tasks recorded the verified outcome in the Codex reply.
   for (let index = state.conversation.length - 1; index >= 0; index--) {
@@ -1762,10 +1783,11 @@ function renderDeploymentRepair(task, releaseDetailsOpen) {
 
 let deploymentLogView;
 
-function openDeploymentLog(task, stepId) {
+function openDeploymentLog(task, stepId, roundIndex) {
   const dialog = $("#deploymentLogDialog");
   $("#deploymentLogContent").textContent = "";
-  deploymentLogView = { taskId: task.id, stepId, logId: task.result?.deploymentLogID, offset: 0, loading: false };
+  const result = roundIndex === "" ? task.result : task.result?.releaseRounds?.[Number(roundIndex)];
+  deploymentLogView = { taskId: task.id, stepId, roundIndex, logId: result?.deploymentLogID, offset: 0, loading: false };
   dialog.showModal();
   deploymentLogView.timer = window.setInterval(refreshDeploymentLog, 1000);
   return refreshDeploymentLog();
@@ -1775,7 +1797,9 @@ async function refreshDeploymentLog() {
   const view = deploymentLogView;
   const task = state.selected;
   if (!view || view.loading || view.taskId !== task?.id) return;
-  const step = releasePanelSteps(task.result?.releaseSteps || []).find((item) => item.id === view.stepId);
+  const historical = view.roundIndex !== "";
+  const result = historical ? task.result?.releaseRounds?.[Number(view.roundIndex)] : task.result;
+  const step = releasePanelSteps(savedReleaseSteps({ result })).find((item) => item.id === view.stepId);
   const body = $("#deploymentLogContent");
   const notice = $("#deploymentLogNotice");
   const atBottom = body.scrollHeight - body.clientHeight - body.scrollTop < 18;
@@ -1786,11 +1810,12 @@ async function refreshDeploymentLog() {
   const showSavedTail = () => {
     const text = step?.output || "";
     if (body.textContent !== text) body.textContent = text;
-    showNotice(step?.outputTruncated ? "旧记录的开头未保存，以下是当时留存的日志。" : text ? "" : "等待命令输出…");
+    showNotice(step?.outputTruncated ? "旧记录的开头未保存，以下是当时留存的日志。" : text ? "" : (historical || isCompleted(task)) ? "没有留存的命令输出。" : "等待命令输出…");
     if (atBottom) body.scrollTop = body.scrollHeight;
   };
   if (!view.logId) {
     showSavedTail();
+    if (historical || isCompleted(task)) window.clearInterval(view.timer);
     return;
   }
   view.loading = true;
@@ -1821,13 +1846,34 @@ async function refreshDeploymentLog() {
     if (deploymentLogView === view) showNotice("暂时无法读取详细日志，正在重试。");
   } finally {
     view.loading = false;
-    if (deploymentLogView === view && step?.status !== "running" && task.status !== "running") {
+    if (deploymentLogView === view && (historical || (step?.status !== "running" && task.status !== "running"))) {
       window.clearInterval(view.timer);
     }
   }
 }
 
-function renderReleasePanel(task, open, releaseDetailsOpen = new Set()) {
+function renderReleaseStepRecord(step, statuses) {
+  const time = [step.startedAt, step.finishedAt].filter(Boolean).map((value) => new Date(value).toLocaleString()).join(" → ");
+  const outcome = step.skipReason || step.summary || step.activity ||
+    (step.id === "update_apifox" && step.status === "skipped" ? "本次发布无接口变更" : "");
+  return `<p class="release-step-activity"><strong>${escapeHTML(step.name)} · ${statuses[step.status]?.label || "无记录"}</strong>
+    ${time ? `<br>${escapeHTML(time)}` : ""}${outcome ? `<br>${escapeHTML(outcome)}` : ""}</p>
+    ${step.error ? `<p class="release-step-error">${escapeHTML(step.error)}</p>` : ""}`;
+}
+
+function renderPreviousReleaseRecord(step, statuses, listItem = true) {
+  const tag = listItem ? "li" : "div";
+  return `<${tag}>${renderReleaseStepRecord(step, statuses)}
+    ${step.progress?.length ? `<ul class="release-progress">${step.progress.map((entry) =>
+      `<li><span class="release-progress-label">${escapeHTML(entry.label)} · ${statuses[entry.status]?.label || "无记录"}</span></li>`).join("")}</ul>` : ""}
+    ${step.endpoints?.length ? `<ul class="release-endpoints">${step.endpoints.map((endpoint) =>
+      `<li>${escapeHTML(endpoint.method)} ${escapeHTML(endpoint.path)} ${escapeHTML(endpoint.summary || "")}</li>`).join("")}</ul>` : ""}
+    ${step.outputMilestones?.length ? `<ul class="release-deployment-milestones">${step.outputMilestones.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul>` : ""}
+    ${step.output ? `<pre class="release-step-activity">${escapeHTML(step.output)}</pre>` : ""}</${tag}>`;
+}
+
+function renderReleaseCards(task, releaseDetailsOpen, roundIndex = "") {
+  const historical = roundIndex !== "";
   const statuses = {
     pending: { label: "待执行", icon: "" },
     running: { label: "执行中", icon: "" },
@@ -1837,84 +1883,101 @@ function renderReleasePanel(task, open, releaseDetailsOpen = new Set()) {
     waiting_review: { label: "等待审核", icon: "!" },
     waiting_input: { label: "等待执行", icon: "◷" },
   };
-  const steps = releasePanelSteps(task.result?.releaseSteps || []);
+  const completed = historical || isCompleted(task);
+  const savedSteps = savedReleaseSteps(task);
+  const steps = releasePanelSteps(completed ? savedSteps.filter((step) => step.id !== "notify") : savedSteps);
+  const releaseAttempts = task.result?.releaseAttempts || [];
+  return steps.length ? `<ol class="release-steps">${steps.map((step) => {
+    const status = Object.hasOwn(statuses, step.status) ? step.status : "pending";
+    const { label, icon } = statuses[status];
+    const isGit = step.name === "Git 命令执行";
+    const isApifox = step.id === "update_apifox";
+    const isDeployment = ["build", "deploy", "deployment"].includes(step.id);
+    const deploymentLog = (isDeployment || step.id === "notify") && (step.output || step.outputTruncated || (task.result?.deploymentLogID && status !== "pending"));
+    const stage = releaseStage(step.id);
+    const currentRecords = savedSteps.filter((entry) => releaseStage(entry.id) === stage && entry.status !== "pending");
+    const earlierRecords = releaseAttempts.filter((entry) => releaseStage(entry.id) === stage);
+    const autoExpand = !completed && ["running", "waiting_review", "waiting_input"].includes(status);
+    const progress = isApifox && !autoExpand ? compactApifoxProgress(step.progress || []) : step.progress;
+    const deploymentMilestones = deploymentLog ? (task.result?.deploymentLogID
+      ? (step.outputMilestones?.length ? step.outputMilestones : [step.activity].filter(Boolean))
+      : [...new Set([...(progress || []).map((entry) => entry.label), ...(step.outputMilestones || [])])]) : [];
+    const apifoxOverview = isApifox ? apifoxReleaseOverview(task, historical) : null;
+    const gitOverview = isGit ? gitReleaseOverview(task) : [];
+    const activity = isApifox ? progress?.at(-1)?.label || step.activity : step.activity || progress?.at(-1)?.label;
+    const summaryLines = [...gitOverview];
+    if (apifoxOverview?.summary) {
+      summaryLines.push(apifoxOverview.summary);
+    } else if (activity && !(isApifox && status === "success") && (!gitOverview.length || status !== "success")) {
+      summaryLines.push(activity);
+    }
+    const completedDeployment = isDeployment && status === "success";
+    const deploymentLogButton = deploymentLog ? `<button type="button" class="button release-log-button" data-open-deployment-log="${step.id}" data-release-round-index="${roundIndex}">查看详细日志</button>` : "";
+    const deploymentOverview = completedDeployment ? [
+      deploymentMilestones.filter((item) => /\bdeploy success$/.test(item))
+        .map((item) => item.replace(/^✅\s*|\s+deploy success$/g, ""))
+        .join("、"),
+      deploymentMilestones.findLast((item) => /^(钉钉通知发送|跳过钉钉通知)/.test(item)),
+      step.oneOffNotice || deploymentMilestones.findLast((item) => item.startsWith("system-tag-backfill 已交给远端后台")),
+    ] : [];
+    const recordKey = historical ? `round-${roundIndex}-${stage}` : stage;
+    const progressList = progress?.length ? `<ul class="release-progress" aria-label="${escapeHTML(step.name)}执行进度">${progress.map((entry) => {
+      const entryStatus = Object.hasOwn(statuses, entry.status) ? entry.status : "pending";
+      const { label, icon } = statuses[entryStatus];
+      return `<li>
+        <span class="release-progress-icon ${entryStatus}" role="img" aria-label="${label}" title="${label}">${icon || (entryStatus === "running" ? "" : "·")}</span>
+        <span class="release-progress-label">${escapeHTML(entry.label)}</span>
+        ${entry.count > 1 ? `<span class="release-progress-count" aria-label="共 ${entry.count} 次">×${entry.count}</span>` : ""}
+      </li>`;
+    }).join("")}</ul>` : "";
+    const endpoints = apifoxOverview?.endpoints || [];
+    const endpointList = endpoints.length ? `<ul class="release-endpoints" aria-label="已更新接口">${endpoints.map((endpoint) => `<li><strong>${escapeHTML(endpoint.method)} ${escapeHTML(endpoint.path)}</strong>${endpoint.summary ? `<span>${escapeHTML(endpoint.summary)}</span>` : ""}</li>`).join("")}</ul>` : "";
+    const milestoneList = deploymentMilestones.length ? `<ul class="release-deployment-milestones">${deploymentMilestones.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul>` : "";
+    const detailsOpen = autoExpand || releaseDetailsOpen.has(recordKey);
+    const hasDetails = completed || autoExpand || currentRecords.length || earlierRecords.length || deploymentLogButton;
+    const cardSummary = completedDeployment
+      ? [deploymentOverview[0] ? `${deploymentOverview[0]} 已部署` : "构建与部署完成", ...deploymentOverview.slice(1)]
+      : step.skipReason ? [step.skipReason]
+      : isApifox && status === "skipped" ? ["本次发布无接口变更"]
+      : summaryLines;
+    return `<li class="release-step">
+      <div class="release-step-heading">
+        <span class="release-step-icon ${status}" aria-hidden="true">${icon}</span>
+        <div><strong>${escapeHTML(step.name)}</strong><span class="release-step-status ${status}">${label}</span></div>
+      </div>
+      ${hasDetails || cardSummary.some(Boolean) ? `<div class="release-node-summary">
+        ${cardSummary.filter(Boolean).map((line) => `<p class="release-step-activity">${escapeHTML(line)}</p>`).join("")}
+        ${hasDetails ? `<details class="release-node-details" data-release-details="${recordKey}" ${autoExpand ? "data-release-auto-open" : ""} ${detailsOpen ? "open" : ""}>
+          <summary>执行明细</summary>
+          ${currentRecords.length ? currentRecords.map((entry) => entry.id === "notify" ? renderPreviousReleaseRecord(entry, statuses, false) : renderReleaseStepRecord(entry, statuses)).join("") : '<p class="release-step-activity">没有留存的执行记录。</p>'}
+          ${endpointList}${progressList}${milestoneList}${deploymentLogButton}
+          ${earlierRecords.length ? `<ul class="release-history">${earlierRecords.map((entry) => renderPreviousReleaseRecord(entry, statuses)).join("")}</ul>` : ""}
+        </details>` : ""}
+      </div>` : ""}
+      ${status === "failed" && !completed ? `<p class="release-step-error">${escapeHTML(step.error || "发布步骤执行失败")}</p>` : ""}
+    </li>`;
+  }).join("")}</ol>` : '<p class="task-sub">等待发布步骤初始化</p>';
+}
+
+function renderReleasePanel(task, open, releaseDetailsOpen = new Set()) {
+  const steps = savedReleaseSteps(task);
+  const deployStep = releasePanelSteps(steps).find((step) => step.name === "构建与部署");
   const archived = isArchived(task);
-  const deployStep = steps.find((step) => step.name === "构建与部署");
-  const canChooseDeployment = !archived && (deployStep?.status === "waiting_input" || deployStep?.status === "failed");
+  const canChooseDeployment = !archived && ["waiting_input", "failed"].includes(deployStep?.status);
   const canRetry = task.status === "release_failed" && !archived && !canChooseDeployment;
-  const currentReleaseStep = (task.result?.releaseSteps || []).find((step) => !["success", "skipped"].includes(step.status));
+  const currentReleaseStep = steps.find((step) => !["success", "skipped"].includes(step.status));
   const canSkipReleaseStep = canDiscussRelease(task) && currentReleaseStep &&
     ["waiting_input", "failed"].includes(currentReleaseStep.status);
+  const rounds = task.result?.releaseRounds || [];
+  const latestKey = `round-${rounds.length}`;
+  const latestOpen = !releaseDetailsOpen.has(`closed-${latestKey}`);
   return `<details class="workspace-panel release-panel" aria-labelledby="releasePanelTitle" ${open ? "open" : ""}>
     <summary class="panel-title" id="releasePanelTitle">自动发布</summary>
     <div class="panel-body release-panel-body">
-      ${steps.length ? `<ol class="release-steps">${steps.map((step) => {
-        const status = Object.hasOwn(statuses, step.status) ? step.status : "pending";
-        const { label, icon } = statuses[status];
-        const isGit = step.name === "Git 命令执行";
-        const isApifox = step.id === "update_apifox";
-        const isDeployment = ["build", "deploy", "deployment"].includes(step.id);
-        const deploymentLog = (isDeployment || step.id === "notify") && (step.output || step.outputTruncated || (task.result?.deploymentLogID && status !== "pending"));
-        const progress = isApifox ? compactApifoxProgress(step.progress || []) : step.progress;
-        const deploymentMilestones = deploymentLog ? (task.result?.deploymentLogID
-          ? (step.outputMilestones?.length ? step.outputMilestones : [step.activity].filter(Boolean))
-          : [...new Set([...(progress || []).map((entry) => entry.label), ...(step.outputMilestones || [])])]) : [];
-        const apifoxOverview = isApifox ? apifoxReleaseOverview(task) : null;
-        const gitOverview = isGit ? gitReleaseOverview(task) : [];
-        const activity = isApifox ? progress?.at(-1)?.label || step.activity : step.activity || progress?.at(-1)?.label;
-        const summaryLines = [...gitOverview];
-        if (apifoxOverview?.summary) {
-          summaryLines.push(apifoxOverview.summary);
-        } else if (activity && !(isApifox && status === "success") && (!gitOverview.length || status !== "success")) {
-          summaryLines.push(activity);
-        }
-        const showActivity = !isGit && !isApifox && activity && !progress?.some((entry) => entry.label === activity);
-        const completedDeployment = isDeployment && status === "success";
-        const deploymentLogButton = deploymentLog ? `<button type="button" class="button release-log-button" data-open-deployment-log="${step.id}">查看详细日志</button>` : "";
-        const deploymentOverview = completedDeployment ? [
-          deploymentMilestones.filter((item) => /\bdeploy success$/.test(item))
-            .map((item) => item.replace(/^✅\s*|\s+deploy success$/g, ""))
-            .join("、"),
-          deploymentMilestones.findLast((item) => /^(钉钉通知发送|跳过钉钉通知)/.test(item)),
-          step.oneOffNotice || deploymentMilestones.findLast((item) => item.startsWith("system-tag-backfill 已交给远端后台")),
-        ] : [];
-        const detailsKey = isGit ? "git" : "apifox";
-        const progressList = progress?.length ? `<ul class="release-progress" aria-label="${escapeHTML(step.name)}执行进度">${progress.map((entry) => {
-          const entryStatus = Object.hasOwn(statuses, entry.status) ? entry.status : "pending";
-          const { label, icon } = statuses[entryStatus];
-          return `<li>
-            <span class="release-progress-icon ${entryStatus}" role="img" aria-label="${label}" title="${label}">${icon || (entryStatus === "running" ? "" : "·")}</span>
-            <span class="release-progress-label">${escapeHTML(entry.label)}</span>
-            ${entry.count > 1 ? `<span class="release-progress-count" aria-label="共 ${entry.count} 次">×${entry.count}</span>` : ""}
-          </li>`;
-        }).join("")}</ul>` : "";
-        return `<li class="release-step">
-          <div class="release-step-heading">
-            <span class="release-step-icon ${status}" aria-hidden="true">${icon}</span>
-            <div><strong>${escapeHTML(step.name)}</strong>${status !== "failed" || isGit ? `<span class="release-step-status ${status}">${label}</span>` : ""}</div>
-          </div>
-          ${completedDeployment ? `<div class="release-node-summary">
-            <p class="release-step-activity">${deploymentOverview[0] ? `${escapeHTML(deploymentOverview[0])} 已部署` : "构建与部署完成"}</p>
-            ${deploymentOverview.slice(1).filter(Boolean).map((line) => `<p class="release-step-activity">${escapeHTML(line)}</p>`).join("")}
-            ${deploymentMilestones.length || progressList || deploymentLogButton ? `<details class="release-node-details" data-release-details="deployment" ${releaseDetailsOpen.has("deployment") ? "open" : ""}>
-              <summary>执行明细</summary>
-              ${deploymentMilestones.length ? `<ul class="release-deployment-milestones">${deploymentMilestones.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul>` : progressList}
-              ${deploymentLogButton}
-            </details>` : ""}
-          </div>` : isGit || isApifox ? summaryLines.length || progressList || apifoxOverview?.endpoints?.length ? `<div class="release-node-summary">
-            ${summaryLines.map((line) => `<p class="release-step-activity">${escapeHTML(line)}</p>`).join("")}
-            ${progressList || apifoxOverview?.endpoints?.length ? `<details class="release-node-details" data-release-details="${detailsKey}" ${releaseDetailsOpen.has(detailsKey) ? "open" : ""}>
-              <summary>执行明细</summary>
-              ${apifoxOverview?.endpoints?.length ? `<ul class="release-endpoints" aria-label="已更新接口">${apifoxOverview.endpoints.map((endpoint) => `<li><strong>${escapeHTML(endpoint.method)} ${escapeHTML(endpoint.path)}</strong>${endpoint.summary ? `<span>${escapeHTML(endpoint.summary)}</span>` : ""}</li>`).join("")}</ul>` : ""}
-              ${progressList}
-            </details>` : ""}
-          </div>` : "" : deploymentLog ? "" : `${showActivity ? `<p class="release-step-activity">${escapeHTML(activity)}</p>` : ""}${progressList}`}
-          ${deploymentLog && !completedDeployment ? `
-            ${deploymentMilestones.length ? `<ul class="release-deployment-milestones">${deploymentMilestones.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul>` : ""}
-            ${deploymentLogButton}` : ""}
-          ${status === "failed" ? `<p class="release-step-error">${escapeHTML(step.error || "发布步骤执行失败")}</p>` : ""}
-        </li>`;
-      }).join("")}</ol>` : '<p class="task-sub">等待发布步骤初始化</p>'}
+      <details class="release-round" data-latest-release-round="${latestKey}" ${latestOpen ? "open" : ""}>
+        <summary>第 ${rounds.length + 1} 轮 · 最新</summary>
+        ${renderReleaseCards(task, releaseDetailsOpen)}
+      </details>
       ${renderConflictReview(task)}
       ${renderDeploymentRepair(task, releaseDetailsOpen)}
       ${canChooseDeployment ? renderDeploymentControls(task) : ""}
@@ -1922,6 +1985,14 @@ function renderReleasePanel(task, open, releaseDetailsOpen = new Set()) {
         ${canRetry ? '<button type="button" class="button primary" data-approval="retry">重试失败步骤</button>' : ""}
         ${canSkipReleaseStep ? `<button type="button" class="button" id="skipReleaseStep" data-step-id="${escapeHTML(currentReleaseStep.id)}" data-step-name="${escapeHTML(currentReleaseStep.name)}" ${isCodexActive() ? "disabled" : ""}>跳过当前步骤</button>` : ""}
       </div>` : ""}
+      ${rounds.map((round, index) => {
+        const key = `round-${index}`;
+        const time = round.finishedAt ? new Date(round.finishedAt).toLocaleString() : "";
+        return `<details class="release-round" data-release-details="${key}" ${releaseDetailsOpen.has(key) ? "open" : ""}>
+          <summary>第 ${index + 1} 轮${time ? ` · ${escapeHTML(time)}` : ""}</summary>
+          ${renderReleaseCards({ ...task, result: round }, releaseDetailsOpen, index)}
+        </details>`;
+      }).reverse().join("")}
     </div>
   </details>`;
 }
@@ -1972,8 +2043,12 @@ function renderWorkspace({ entering = false } = {}) {
   const previousResults = $(".task-results");
   const previousReleasePanel = sameWorkspace ? previousCenter.querySelector(".release-panel") : null;
   const releaseOpen = previousReleasePanel?.open ?? true;
-  const releaseDetailsOpen = new Set(Array.from(previousReleasePanel?.querySelectorAll("[data-release-details][open]") || [],
+  const releaseDetailsOpen = new Set(Array.from(previousReleasePanel?.querySelectorAll("[data-release-details][open]:not([data-release-auto-open])") || [],
     (details) => details.dataset.releaseDetails));
+  const previousLatestRound = previousReleasePanel?.querySelector("[data-latest-release-round]");
+  if (previousLatestRound && !previousLatestRound.open) {
+    releaseDetailsOpen.add(`closed-${previousLatestRound.dataset.latestReleaseRound}`);
+  }
   const resultsOpen = sameWorkspace && previousResults?.dataset.phase === task.phase ? previousResults.open : undefined;
   const currentPlanOpen = resultsOpen === undefined ? true : previousResults.querySelector(".result-original-plan")?.open ?? true;
   const detailsOpen = $(".workspace-details")?.classList.contains("is-open");
@@ -1999,9 +2074,8 @@ function renderWorkspace({ entering = false } = {}) {
     ? '<div class="archive-notice">任务已归档。Codex 会话没有停止；恢复任务后可以继续操作。</div>' : "";
   const releaseChatAvailable = canDiscussRelease(task);
   const completedChat = releaseChatAvailable && task.phase === "done";
-  if (!releaseChatAvailable && state.discussionFullAccessTaskID === task.id) state.discussionFullAccessTaskID = null;
   const accessControl = releaseChatAvailable
-    ? '<button type="button" class="composer-option discussion-access-button" id="discussionAccess" title="切换当前任务会话的工具权限">只读权限</button>'
+    ? `<button type="button" class="composer-option discussion-access-button" id="discussionAccess" title="切换工作台的会话工具权限">${hasDiscussionFullAccess() ? "完全访问" : "只读权限"}</button>`
     : '<span class="composer-option" title="Codex 拥有本机进程权限，工具执行无需审批">完全访问</span>';
   const canConfigureCodex = releaseChatAvailable || (!isArchived(task) &&
     ["plan", "development", "dev_review", "risk_review"].includes(displayPhase(task.phase)) &&
@@ -2182,14 +2256,14 @@ function renderWorkspace({ entering = false } = {}) {
   $("#sendMessage").dataset.gated = String(gated);
   $("#messageInput").dataset.phaseGated = String(gated);
   $("#discussionAccess")?.addEventListener("click", async () => {
-    if (state.discussionFullAccessTaskID === task.id) {
-      state.discussionFullAccessTaskID = null;
+    if (hasDiscussionFullAccess()) {
+      localStorage.setItem(discussionAccessKey, "false");
     } else {
-      const confirmed = await confirmNearButton("#discussionAccess", "为当前任务会话开启完全访问？", "Codex 可以通过 SSH 访问测试服，并使用本机和远端账号权限。此设置在手动关闭或离开任务时清除。", "开启完全访问");
+      const confirmed = await confirmNearButton("#discussionAccess", "为工作台开启完全访问？", "适用的任务会话共用此权限。Codex 可以通过 SSH 访问测试服，并使用本机和远端账号权限。设置会保留，直到你手动切回只读权限。", "开启完全访问");
       if (!confirmed || state.selected?.id !== task.id || !canDiscussRelease(state.selected) || isCodexActive() || state.sendingMessage) return;
-      state.discussionFullAccessTaskID = task.id;
+      localStorage.setItem(discussionAccessKey, "true");
     }
-    renderWorkspace();
+    updateDiscussionAccess();
     $("#discussionAccess")?.focus();
   });
   renderConversation(false, conversationTop);
@@ -2368,7 +2442,7 @@ function renderWorkspace({ entering = false } = {}) {
     void runButtonRequest(current, () => sendApproval("skip_release_step", stepName, stepId));
   });
   $("#workspace").querySelectorAll("[data-open-deployment-log]").forEach((button) => {
-    bindRequestClick(button, () => openDeploymentLog(task, button.dataset.openDeploymentLog), `${task.id}:deployment-log:${button.dataset.openDeploymentLog}`);
+    bindRequestClick(button, () => openDeploymentLog(task, button.dataset.openDeploymentLog, button.dataset.releaseRoundIndex), `${task.id}:deployment-log:${button.dataset.releaseRoundIndex}:${button.dataset.openDeploymentLog}`);
   });
   bindRequestClick($("#releaseSessionLock"), async () => {
     try {
@@ -2403,7 +2477,7 @@ async function sendMessage({ revision = false } = {}) {
   const wasActive = isCodexActive();
   const releaseChat = canDiscussRelease(task);
   if (releaseChat && wasActive) return;
-  const discussionFullAccess = releaseChat && state.discussionFullAccessTaskID === taskID;
+  const discussionFullAccess = releaseChat && hasDiscussionFullAccess();
   sendUsageLimits.delete(taskID);
   renderConversationUsageNotice();
   state.sendingMessage = true;
@@ -2752,7 +2826,6 @@ bindRequestClick($("#backToTasks"), () => {
   gitExplorer.setTask(null);
   $("#workspacePage").classList.add("hidden"); $("#listPage").classList.remove("hidden");
   $("#pageTitle").textContent = "开发工作流"; state.selected = null; state.draft = ""; state.approvalDraft = "";
-  state.discussionFullAccessTaskID = null;
   return refreshTasks();
 });
 $("#filters").addEventListener("click", (event) => {
