@@ -1,11 +1,11 @@
 import { createGitExplorer } from "./git.js";
 import { runButtonRequest, trackRequestButton } from "./request-button.js";
 const $ = (selector) => document.querySelector(selector);
-const discussionAccessKey = "workflow.discussionFullAccess";
+const messageImageTypes = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 const state = {
   speedMode: localStorage.getItem("workflow.speedMode") || "default",
   tasks: [], filter: "all", selected: null, conversation: [],
-  releasePollTaskID: null, releaseConflictDrafts: new Map(), deploymentDrafts: new Map(),
+  deploymentDrafts: new Map(),
   conversationError: "", draft: "", approvalDraft: "", revisionDrafts: new Map(), riskDrafts: new Map(), deploymentRepairDrafts: new Map(),
   codexModels: [], codexDefaultModel: "", codexModelsLoading: false, selectedModel: localStorage.getItem("workflow.codexModel") || "",
   conversationStream: null, activeStreamMessage: null, pendingUserInput: null, answeringUserInput: false, sendingMessage: false, attachments: [], attachmentMenuOpen: false,
@@ -130,7 +130,7 @@ function conversationText(message) {
       text = text.trim();
     }
     if (text.startsWith("已审核通过的方案如下，请严格按此实现：")) return "我已通过开发方案。";
-    if (text.startsWith("请审查本任务当前代码差异。")) return "我已验收开发结果，开始 Code Review。";
+    if (text.startsWith("请审查本任务当前代码差异。")) return "我已验收开发结果，进入 Code Review。";
     if (text.startsWith("工作台发布重试指令：")) return "我已发起发布重试。";
     if (text.startsWith("工作台自动发布指令：")) return "我已确认并发起发布流程。";
     const fixRequest = text.indexOf("整改要求：");
@@ -178,10 +178,9 @@ function fileChangeLabelHTML(label) {
   return `<span class="execution-file-change"><span class="execution-action-label">修改文件</span><span class="execution-file-paths">${paths.map((path) => `<span>${escapeHTML(path)}</span>`).join("")}</span></span>`;
 }
 
-function executionStepLabelHTML(step, showDetails) {
+function executionStepLabelHTML(step) {
   const fileChange = fileChangeLabelHTML(step.label);
   if (fileChange) return fileChange;
-  if (!showDetails) return step.command ? `<span>执行命令：${escapeHTML(step.command)}</span>` : escapeHTML(step.label);
 
   const fields = [
     ["原始命令", step.command],
@@ -198,12 +197,13 @@ function executionStepLabelHTML(step, showDetails) {
 
 function executionStepsHTML(message) {
   if (!message.steps?.length) return "";
-  const renderStep = (step, showDetails) => `<div class="execution-step"><span class="execution-step-state ${escapeHTML(step.status)}">${step.status === "running" && message.streaming ? "◌" : step.status === "failed" ? "!" : step.status === "running" ? "·" : "✓"}</span>${executionStepLabelHTML(step, showDetails)}</div>`;
+  const renderStep = (step) => `<div class="execution-step"><span class="execution-step-state ${escapeHTML(step.status)}">${step.status === "running" && message.streaming ? "◌" : step.status === "failed" ? "!" : step.status === "running" ? "·" : "✓"}</span>${executionStepLabelHTML(step)}</div>`;
   const key = `group:${state.selected?.id}:${message.steps[0].id}`;
   const expanded = executionDetailsState.get(key) === true;
-  const latestStep = message.streaming ? message.steps.findLast((step) => step.command) : message.steps.at(-1);
-  const preview = latestStep ? `<div class="execution-step-preview">${renderStep(latestStep, false)}</div>` : "";
-  return `<details class="execution-steps" data-execution-key="${escapeHTML(key)}" ${expanded ? "open" : ""}><summary>${message.streaming ? "正在执行" : "执行步骤"} · ${message.steps.length} 项</summary>${preview}<div class="execution-step-list">${message.steps.map((step) => renderStep(step, true)).join("")}</div></details>`;
+  const latestCommand = message.streaming ? message.steps.findLast((step) => step.status === "running" && step.command)?.command : "";
+  const command = latestCommand ? escapeHTML(latestCommand) : "";
+  const preview = command ? `<div class="execution-step-preview" title="${command}">执行命令：${command}</div>` : "";
+  return `<details class="execution-steps" data-execution-key="${escapeHTML(key)}" ${expanded ? "open" : ""}><summary>${message.streaming ? "正在执行" : "执行步骤"} · ${message.steps.length} 项</summary><div class="execution-step-list">${message.steps.map(renderStep).join("")}</div></details>${preview}`;
 }
 
 const conflictConfirmationText = "已确认解决合并冲突";
@@ -214,6 +214,18 @@ function isConflictResolutionMessage(message) {
   return text === conflictConfirmationText || text === "我已确认解决合并冲突。" ||
     (text.startsWith("You are working inside Codex Workflow Workbench.") &&
       text.split("\nUser request or context:\n", 1)[0].includes("\nPhase: release_conflict."));
+}
+
+function conversationImagesHTML(message) {
+  const images = message.imagePreviews?.length
+    ? message.imagePreviews
+    : (message.images || []).map((name) => ({
+      name: "会话附件",
+      dataURL: `/api/tasks/${encodeURIComponent(state.selected.id)}/conversation/images/${encodeURIComponent(name)}`,
+    }));
+  if (!images.length) return "";
+  return `<div class="conversation-images">${images.map((image) =>
+    `<img src="${escapeHTML(image.dataURL)}" alt="${escapeHTML(image.name)}" loading="lazy">`).join("")}</div>`;
 }
 
 function conversationHTML() {
@@ -233,9 +245,9 @@ function conversationHTML() {
   }
   return messages
     .filter(({ message, text }) => message.role !== "system" || text !== "工作台自动续跑开发")
-    .filter(({ message, text }) => text || message.streaming || message.steps?.length)
+    .filter(({ message, text }) => text || message.streaming || message.steps?.length || message.images?.length || message.imagePreviews?.length)
     .map(({ message, text }) => message.role === "system" ? `<div class="conversation-notice" role="status">${escapeHTML(text)}</div>` : `<div class="conversation-message ${message.role === "user" ? "user" : "codex"}${message.streaming ? " streaming" : ""}">
-    ${message.role === "user" ? "" : `<div class="conversation-role">Codex</div>`}${executionStepsHTML(message)}${text ? `<div class="conversation-text">${renderMarkdown(text)}</div>` : ""}${message.streaming ? `<div class="codex-activity"><span class="activity-orb"></span><span class="activity-label">${fileChangeLabelHTML(message.activity) || escapeHTML(message.activity || "思考中")}</span><span class="activity-dots"><i></i><i></i><i></i></span></div>` : ""}
+    ${message.role === "user" ? "" : `<div class="conversation-role">Codex</div>`}${executionStepsHTML(message)}${text ? `<div class="conversation-text">${renderMarkdown(text)}</div>` : ""}${conversationImagesHTML(message)}${message.streaming ? `<div class="codex-activity"><span class="activity-orb"></span><span class="activity-label">${fileChangeLabelHTML(message.activity) || escapeHTML(message.activity || "思考中")}</span><span class="activity-dots"><i></i><i></i><i></i></span></div>` : ""}
   </div>`).join("") + userInputHTML();
 }
 
@@ -289,10 +301,10 @@ function planReviewHTML() {
   const disabled = state.submittingApproval === task.id ? "disabled" : "";
   return `<section class="approval-card plan-review-card" aria-label="方案审核">
     ${state.conversationError && task.result?.summary ? `<div class="conversation-text">${renderMarkdown(task.result.summary)}</div>` : ""}
-    <h3>确认此方案并开始开发，还是需要修改？</h3>
+    <h3>确认此方案，还是需要修改？</h3>
     <textarea id="approvalComment" aria-label="方案修改意见" rows="2" placeholder="要求修改时，请填写修改意见" ${disabled}>${escapeHTML(state.approvalDraft)}</textarea>
     <div class="modal-actions"><button type="button" class="button" data-plan-approval="request_changes" ${disabled}>要求修改</button>
-    <button type="button" class="button primary" data-plan-approval="approve" ${disabled}>确认并开发</button></div>
+    <button type="button" class="button primary" data-plan-approval="approve" ${disabled}>确认方案</button></div>
   </section>`;
 }
 
@@ -310,27 +322,8 @@ function userInputHTML() {
     <div class="user-input-actions"><span class="user-input-error" role="alert"></span><button type="submit" class="button primary" ${state.answeringUserInput ? "disabled" : ""}>${state.answeringUserInput ? "正在提交…" : "提交选择"}</button></div></form>`;
 }
 
-function hasDiscussionFullAccess() {
-  return localStorage.getItem(discussionAccessKey) !== "false";
-}
-
-function updateDiscussionAccess() {
-  const discussionAccess = $("#discussionAccess");
-  if (discussionAccess) {
-    const armed = hasDiscussionFullAccess();
-    discussionAccess.setAttribute("aria-pressed", String(armed));
-    discussionAccess.textContent = armed ? "完全访问" : "只读权限";
-    discussionAccess.disabled = isCodexActive() || state.sendingMessage || state.codexRestarting;
-  }
-}
-
-window.addEventListener("storage", (event) => {
-  if (event.key === discussionAccessKey || event.key === null) updateDiscussionAccess();
-});
-
 function renderConversation(forceBottom = false, restoredTop = null) {
   updateSendButton();
-  updateDiscussionAccess();
   const revisionSubmit = $("#submitDevelopmentRevision");
   if (revisionSubmit) revisionSubmit.disabled = state.sendingMessage || state.codexRestarting || Boolean(state.pendingUserInput);
   const riskConfirm = $('.task-results [data-approval="confirm"]');
@@ -446,6 +439,8 @@ function startConversationStream(taskID) {
       state.sendingMessage = false;
       state.codexRestarting = false;
       state.codexActive = true;
+      const resultCard = $(".task-results");
+      if (resultCard) resultCard.hidden = true;
       if (state.activeStreamMessage?.streaming) {
         state.activeStreamMessage.activity ||= "思考中";
       } else {
@@ -643,10 +638,11 @@ function textAfterSteering(text, message) {
     : text;
 }
 
-function appendUserMessage(text) {
+function appendUserMessage(text, imagePreviews = []) {
   const message = {
     role: "user",
     text,
+    imagePreviews,
   };
   state.conversation.push(message);
   renderConversation(!$('#workspace[data-phase="release"] .conversation-panel.is-collapsed'));
@@ -808,7 +804,7 @@ function needsUserAction(task) {
   if (task.approval || task.status === "waiting_approval") return true;
   if (task.codexActive && task.status !== "persistence_error") return false;
   if (["dev_review", "risk_review", "release"].includes(task.phase) && task.status === "waiting_user") return true;
-  return ["paused", "needs_review", "release_failed", "persistence_error", "codex_error"].includes(task.status);
+  return ["ready", "stage_failed", "paused", "needs_review", "release_failed", "persistence_error", "codex_error"].includes(task.status);
 }
 
 function taskState(task) {
@@ -816,6 +812,8 @@ function taskState(task) {
   if (isCompleted(task)) return ["已完成", "done", "✓"];
   if (task.codexActive && !needsUserAction(task)) return ["进行中", "running", "↻"];
   if (task.status === "paused") return ["已暂停", "paused", "Ⅱ"];
+  if (task.status === "ready") return ["待开始", "waiting", "…"];
+  if (task.status === "stage_failed") return ["阶段失败", "error", "!"];
   if (task.status === "codex_error") return ["Codex 连接失败", "error", "!"];
   if (task.status === "release_failed") return ["发布暂停", "error", "!"];
   if (task.status === "persistence_error") return ["状态保存失败", "error", "!"];
@@ -858,12 +856,14 @@ async function refreshVisibleTasks() {
     return;
   }
   const { id, phase, status } = state.selected;
-  if (phase !== "release" || status !== "running" || state.releasePollTaskID === id) return;
-  state.releasePollTaskID = id;
+  const releaseRunning = phase === "release" && status === "running";
+  const eventsVisible = $("#workspaceDetails")?.getClientRects().length;
+  if ((!releaseRunning && !eventsVisible) || state.taskPollID === id) return;
+  state.taskPollID = id;
   try {
     await refreshSelectedTask(id, { background: true });
   } finally {
-    if (state.releasePollTaskID === id) state.releasePollTaskID = null;
+    if (state.taskPollID === id) state.taskPollID = null;
   }
 }
 
@@ -964,6 +964,8 @@ async function openTask(id) {
   stopConversationStream();
   try {
     state.selected = await api(`/api/tasks/${id}`);
+    state.attachments = [];
+    state.attachmentMenuOpen = false;
     state.conversation = [];
     state.conversationError = "";
     state.conversationLoading = true;
@@ -1260,6 +1262,14 @@ async function refreshSelectedTask(taskID, { manual = false, background = false 
     if (state.selected?.id !== taskID) return;
     if (background && (state.selected !== previousTask || JSON.stringify(task) === JSON.stringify(previousTask))) return;
     state.selected = task;
+    if (background) {
+      const { events, updatedAt, ...taskDetails } = task;
+      const { events: previousEvents, updatedAt: previousUpdatedAt, ...previousDetails } = previousTask;
+      if (JSON.stringify(taskDetails) === JSON.stringify(previousDetails)) {
+        if (JSON.stringify(events) !== JSON.stringify(previousEvents)) renderRuntimeEvents(events);
+        return;
+      }
+    }
     renderWorkspace();
   } catch (error) {
     if (manual) throw error;
@@ -1287,7 +1297,7 @@ function fastModeDescription(tier) {
 }
 
 document.addEventListener("click", (event) => {
-  if (!state.attachmentMenuOpen || event.target.closest(".composer-add-wrap")) return;
+  if (!state.attachmentMenuOpen || event.target.closest(".composer-add-wrap, #fileInput")) return;
   state.attachmentMenuOpen = false;
   if (state.selected) renderWorkspace();
 });
@@ -1567,7 +1577,7 @@ function riskSubmitState(pendingRisks, drafts) {
   const decisions = collectRiskDecisions(pendingRisks, drafts);
   const hasFixes = decisions.some((decision) => decision.action === "fix");
   const allAccepted = pendingRisks.length > 0 && !hasFixes && decisions.length === pendingRisks.length;
-  return { label: allAccepted ? "提交风险确认" : "一键整改", enabled: hasFixes || allAccepted, alignLeft: !allAccepted };
+  return { label: hasFixes ? "一键整改" : "确认风险并开始发布", enabled: hasFixes || allAccepted, alignLeft: hasFixes };
 }
 
 function renderDeploymentControls(task) {
@@ -1661,43 +1671,14 @@ function releaseStage(id) {
   return id;
 }
 
-function releaseConflictKey(task) {
-  return JSON.stringify([task.id, task.result?.releaseConflict?.repository]);
-}
-
-function conflictReviewPoints(value) {
-  return (value || "").split(/\n+|(?<=[。！？；])/u).map((point) => point.trim()).filter(Boolean);
-}
-
-function renderConflictReview(task) {
+function renderReleaseConflict(task) {
   const conflict = task.result?.releaseConflict;
   if (!conflict?.files?.length || task.status !== "waiting_user") return "";
-  const drafts = state.releaseConflictDrafts.get(releaseConflictKey(task));
-  const editable = !isArchived(task);
-  return `<form class="release-conflicts" id="releaseConflictForm">
-    <div><h4>审核 dev 合并冲突</h4><p>仓库 ${escapeHTML(conflict.repository)} · ${conflict.files.length} 个冲突文件</p></div>
-    ${conflict.files.map((file) => {
-      const draft = drafts?.get(file.path);
-      const adopted = Boolean(draft?.adopted);
-      return `<article class="release-conflict-card" data-conflict-path="${escapeHTML(file.path)}">
-      <strong>${escapeHTML(file.path)}</strong>
-      ${file.analysis ? `<section class="release-conflict-section">
-        <h5>差异摘要</h5>
-        <ul>${conflictReviewPoints(file.analysis).map((point) => `<li>${escapeHTML(point)}</li>`).join("")}</ul>
-      </section>` : ""}
-      <section class="release-conflict-section">
-        <h5>解决建议</h5>
-        <ol class="release-conflict-suggestion">${conflictReviewPoints(file.suggestion).map((point) => `<li>${escapeHTML(point)}</li>`).join("")}</ol>
-      </section>
-      ${editable ? `<textarea rows="2" required aria-label="冲突解决意见" placeholder="填写这处冲突的解决意见" ${adopted ? "hidden" : ""}>${escapeHTML(draft?.value || "")}</textarea>
-      <div class="result-action-buttons risk-review-actions"><button type="button" class="button" data-adopt-conflict aria-pressed="${adopted}">${adopted ? "已采纳建议" : "采纳建议"}</button></div>` : ""}
-    </article>`;
-    }).join("")}
-    ${editable ? `<div class="result-action-buttons">
-      <button type="submit" class="button primary">确认解决冲突</button>
-      ${conflict.analysisStatus !== "complete" ? '<button type="button" class="button" data-approval="analyze_conflict">生成差异摘要和建议</button>' : ""}
-    </div>` : ""}
-  </form>`;
+  return `<section class="release-conflicts">
+    <div><h4>合并冲突待重试</h4><p>仓库 ${escapeHTML(conflict.repository)}</p></div>
+    <ul>${conflict.files.map((file) => `<li>${escapeHTML(file.path)}</li>`).join("")}</ul>
+    ${!isArchived(task) ? '<div class="result-action-buttons"><button type="button" class="button primary" data-approval="resolve_conflict">重试自动解决冲突</button></div>' : ""}
+  </section>`;
 }
 
 function compactApifoxProgress(entries) {
@@ -1783,11 +1764,16 @@ function renderDeploymentRepair(task, releaseDetailsOpen) {
 
 let deploymentLogView;
 
-function openDeploymentLog(task, stepId, roundIndex) {
+function deploymentLogButtonHTML(stepId, roundIndex, attemptIndex = "") {
+  return `<button type="button" class="button release-card-button" data-open-deployment-log="${escapeHTML(stepId)}" data-release-round-index="${roundIndex}" data-release-attempt-index="${attemptIndex}">查看详细日志</button>`;
+}
+
+function openDeploymentLog(task, stepId, roundIndex, attemptIndex = "") {
   const dialog = $("#deploymentLogDialog");
   $("#deploymentLogContent").textContent = "";
   const result = roundIndex === "" ? task.result : task.result?.releaseRounds?.[Number(roundIndex)];
-  deploymentLogView = { taskId: task.id, stepId, roundIndex, logId: result?.deploymentLogID, offset: 0, loading: false };
+  const logId = attemptIndex === "" ? result?.deploymentLogID : result?.releaseAttempts?.[Number(attemptIndex)]?.deploymentLogID;
+  deploymentLogView = { taskId: task.id, stepId, roundIndex, attemptIndex, logId, offset: 0, loading: false };
   dialog.showModal();
   deploymentLogView.timer = window.setInterval(refreshDeploymentLog, 1000);
   return refreshDeploymentLog();
@@ -1797,9 +1783,10 @@ async function refreshDeploymentLog() {
   const view = deploymentLogView;
   const task = state.selected;
   if (!view || view.loading || view.taskId !== task?.id) return;
-  const historical = view.roundIndex !== "";
-  const result = historical ? task.result?.releaseRounds?.[Number(view.roundIndex)] : task.result;
-  const step = releasePanelSteps(savedReleaseSteps({ result })).find((item) => item.id === view.stepId);
+  const historical = view.roundIndex !== "" || view.attemptIndex !== "";
+  const result = view.roundIndex !== "" ? task.result?.releaseRounds?.[Number(view.roundIndex)] : task.result;
+  const step = view.attemptIndex !== "" ? result?.releaseAttempts?.[Number(view.attemptIndex)]
+    : releasePanelSteps(savedReleaseSteps({ result })).find((item) => item.id === view.stepId);
   const body = $("#deploymentLogContent");
   const notice = $("#deploymentLogNotice");
   const atBottom = body.scrollHeight - body.clientHeight - body.scrollTop < 18;
@@ -1852,16 +1839,23 @@ async function refreshDeploymentLog() {
   }
 }
 
+function deploymentMilestoneLabel(label) {
+  return label?.replace(/^\s*(?:✅|✔️?|✓)\s*/u, "");
+}
+
 function renderReleaseStepRecord(step, statuses) {
-  const time = [step.startedAt, step.finishedAt].filter(Boolean).map((value) => new Date(value).toLocaleString()).join(" → ");
-  const outcome = step.skipReason || step.summary || step.activity ||
+  const deploymentRunning = step.status === "running" && ["build", "deploy", "deployment"].includes(step.id);
+  const latest = deploymentRunning ? deploymentMilestoneLabel(step.outputMilestones?.at(-1)) : "";
+  const startedAt = latest ? step.outputMilestoneAt || step.startedAt : step.startedAt;
+  const time = [startedAt, step.finishedAt].filter(Boolean).map((value) => new Date(value).toLocaleString()).join(" → ");
+  const outcome = latest || step.skipReason || step.summary || step.activity ||
     (step.id === "update_apifox" && step.status === "skipped" ? "本次发布无接口变更" : "");
   return `<p class="release-step-activity"><strong>${escapeHTML(step.name)} · ${statuses[step.status]?.label || "无记录"}</strong>
     ${time ? `<br>${escapeHTML(time)}` : ""}${outcome ? `<br>${escapeHTML(outcome)}` : ""}</p>
     ${step.error ? `<p class="release-step-error">${escapeHTML(step.error)}</p>` : ""}`;
 }
 
-function renderPreviousReleaseRecord(step, statuses, listItem = true) {
+function renderPreviousReleaseRecord(step, statuses, listItem = true, logButton = "") {
   const tag = listItem ? "li" : "div";
   return `<${tag}>${renderReleaseStepRecord(step, statuses)}
     ${step.progress?.length ? `<ul class="release-progress">${step.progress.map((entry) =>
@@ -1869,7 +1863,7 @@ function renderPreviousReleaseRecord(step, statuses, listItem = true) {
     ${step.endpoints?.length ? `<ul class="release-endpoints">${step.endpoints.map((endpoint) =>
       `<li>${escapeHTML(endpoint.method)} ${escapeHTML(endpoint.path)} ${escapeHTML(endpoint.summary || "")}</li>`).join("")}</ul>` : ""}
     ${step.outputMilestones?.length ? `<ul class="release-deployment-milestones">${step.outputMilestones.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul>` : ""}
-    ${step.output ? `<pre class="release-step-activity">${escapeHTML(step.output)}</pre>` : ""}</${tag}>`;
+    ${logButton}</${tag}>`;
 }
 
 function renderReleaseCards(task, releaseDetailsOpen, roundIndex = "") {
@@ -1896,7 +1890,7 @@ function renderReleaseCards(task, releaseDetailsOpen, roundIndex = "") {
     const deploymentLog = (isDeployment || step.id === "notify") && (step.output || step.outputTruncated || (task.result?.deploymentLogID && status !== "pending"));
     const stage = releaseStage(step.id);
     const currentRecords = savedSteps.filter((entry) => releaseStage(entry.id) === stage && entry.status !== "pending");
-    const earlierRecords = releaseAttempts.filter((entry) => releaseStage(entry.id) === stage);
+    const earlierRecords = releaseAttempts.flatMap((entry, index) => releaseStage(entry.id) === stage ? [{ entry, index }] : []);
     const autoExpand = !completed && ["running", "waiting_review", "waiting_input"].includes(status);
     const progress = isApifox && !autoExpand ? compactApifoxProgress(step.progress || []) : step.progress;
     const deploymentMilestones = deploymentLog ? (task.result?.deploymentLogID
@@ -1904,7 +1898,10 @@ function renderReleaseCards(task, releaseDetailsOpen, roundIndex = "") {
       : [...new Set([...(progress || []).map((entry) => entry.label), ...(step.outputMilestones || [])])]) : [];
     const apifoxOverview = isApifox ? apifoxReleaseOverview(task, historical) : null;
     const gitOverview = isGit ? gitReleaseOverview(task) : [];
-    const activity = isApifox ? progress?.at(-1)?.label || step.activity : step.activity || progress?.at(-1)?.label;
+    const deploymentActivity = isDeployment && status === "running"
+      ? deploymentMilestoneLabel(currentRecords.find((entry) => entry.status === "running")?.outputMilestones?.at(-1))
+      : "";
+    const activity = deploymentActivity || (isApifox ? progress?.at(-1)?.label || step.activity : step.activity || progress?.at(-1)?.label);
     const summaryLines = [...gitOverview];
     if (apifoxOverview?.summary) {
       summaryLines.push(apifoxOverview.summary);
@@ -1912,7 +1909,7 @@ function renderReleaseCards(task, releaseDetailsOpen, roundIndex = "") {
       summaryLines.push(activity);
     }
     const completedDeployment = isDeployment && status === "success";
-    const deploymentLogButton = deploymentLog ? `<button type="button" class="button release-log-button" data-open-deployment-log="${step.id}" data-release-round-index="${roundIndex}">查看详细日志</button>` : "";
+    const deploymentLogButton = deploymentLog ? deploymentLogButtonHTML(step.id, roundIndex) : "";
     const deploymentOverview = completedDeployment ? [
       deploymentMilestones.filter((item) => /\bdeploy success$/.test(item))
         .map((item) => item.replace(/^✅\s*|\s+deploy success$/g, ""))
@@ -1921,7 +1918,17 @@ function renderReleaseCards(task, releaseDetailsOpen, roundIndex = "") {
       step.oneOffNotice || deploymentMilestones.findLast((item) => item.startsWith("system-tag-backfill 已交给远端后台")),
     ] : [];
     const recordKey = historical ? `round-${roundIndex}-${stage}` : stage;
-    const progressList = progress?.length ? `<ul class="release-progress" aria-label="${escapeHTML(step.name)}执行进度">${progress.map((entry) => {
+    const deploymentProgress = deploymentMilestones.map((label, index) => {
+      const failed = /失败|\b(?:failed|error)\b/i.test(label);
+      const complete = /成功|完成|已连接|已交给|跳过|deploy success/.test(label);
+      const latest = index === deploymentMilestones.length - 1;
+      return {
+        label: deploymentMilestoneLabel(label),
+        status: failed ? "failed" : complete || !latest || status === "success" ? "success" : status,
+      };
+    });
+    const visibleProgress = isDeployment ? deploymentProgress : progress;
+    const progressList = visibleProgress?.length ? `<ul class="release-progress" aria-label="${escapeHTML(step.name)}执行进度">${visibleProgress.map((entry) => {
       const entryStatus = Object.hasOwn(statuses, entry.status) ? entry.status : "pending";
       const { label, icon } = statuses[entryStatus];
       return `<li>
@@ -1932,8 +1939,9 @@ function renderReleaseCards(task, releaseDetailsOpen, roundIndex = "") {
     }).join("")}</ul>` : "";
     const endpoints = apifoxOverview?.endpoints || [];
     const endpointList = endpoints.length ? `<ul class="release-endpoints" aria-label="已更新接口">${endpoints.map((endpoint) => `<li><strong>${escapeHTML(endpoint.method)} ${escapeHTML(endpoint.path)}</strong>${endpoint.summary ? `<span>${escapeHTML(endpoint.summary)}</span>` : ""}</li>`).join("")}</ul>` : "";
-    const milestoneList = deploymentMilestones.length ? `<ul class="release-deployment-milestones">${deploymentMilestones.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul>` : "";
+    const milestoneList = !isDeployment && deploymentMilestones.length ? `<ul class="release-deployment-milestones">${deploymentMilestones.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul>` : "";
     const detailsOpen = autoExpand || releaseDetailsOpen.has(recordKey);
+    const historyKey = `${recordKey}-history`;
     const hasDetails = completed || autoExpand || currentRecords.length || earlierRecords.length || deploymentLogButton;
     const cardSummary = completedDeployment
       ? [deploymentOverview[0] ? `${deploymentOverview[0]} 已部署` : "构建与部署完成", ...deploymentOverview.slice(1)]
@@ -1951,7 +1959,11 @@ function renderReleaseCards(task, releaseDetailsOpen, roundIndex = "") {
           <summary>执行明细</summary>
           ${currentRecords.length ? currentRecords.map((entry) => entry.id === "notify" ? renderPreviousReleaseRecord(entry, statuses, false) : renderReleaseStepRecord(entry, statuses)).join("") : '<p class="release-step-activity">没有留存的执行记录。</p>'}
           ${endpointList}${progressList}${milestoneList}${deploymentLogButton}
-          ${earlierRecords.length ? `<ul class="release-history">${earlierRecords.map((entry) => renderPreviousReleaseRecord(entry, statuses)).join("")}</ul>` : ""}
+          ${earlierRecords.length ? `<details class="release-node-details" data-release-details="${historyKey}" ${releaseDetailsOpen.has(historyKey) ? "open" : ""}>
+            <summary>历史执行记录（${earlierRecords.length}）</summary>
+            <ul class="release-history">${earlierRecords.map(({ entry, index }) => renderPreviousReleaseRecord(entry, statuses, true,
+              entry.deploymentLogID || entry.output || entry.outputTruncated ? deploymentLogButtonHTML(entry.id, roundIndex, index) : "")).join("")}</ul>
+          </details>` : ""}
         </details>` : ""}
       </div>` : ""}
       ${status === "failed" && !completed ? `<p class="release-step-error">${escapeHTML(step.error || "发布步骤执行失败")}</p>` : ""}
@@ -1964,10 +1976,11 @@ function renderReleasePanel(task, open, releaseDetailsOpen = new Set()) {
   const deployStep = releasePanelSteps(steps).find((step) => step.name === "构建与部署");
   const archived = isArchived(task);
   const canChooseDeployment = !archived && ["waiting_input", "failed"].includes(deployStep?.status);
-  const canRetry = task.status === "release_failed" && !archived && !canChooseDeployment;
   const currentReleaseStep = steps.find((step) => !["success", "skipped"].includes(step.status));
-  const canSkipReleaseStep = canDiscussRelease(task) && currentReleaseStep &&
-    ["waiting_input", "failed"].includes(currentReleaseStep.status);
+  const canRetry = task.phase === "release" && task.status === "release_failed" && !archived && currentReleaseStep?.status === "failed";
+  const canStartReleaseStep = canDiscussRelease(task) && !canChooseDeployment && currentReleaseStep?.status === "waiting_input";
+  const canSkipReleaseStep = canDiscussRelease(task) && ["waiting_input", "failed"].includes(currentReleaseStep?.status);
+  const releaseControlsDisabled = task.codexActive || isCodexActive();
   const rounds = task.result?.releaseRounds || [];
   const latestKey = `round-${rounds.length}`;
   const latestOpen = !releaseDetailsOpen.has(`closed-${latestKey}`);
@@ -1978,12 +1991,12 @@ function renderReleasePanel(task, open, releaseDetailsOpen = new Set()) {
         <summary>第 ${rounds.length + 1} 轮 · 最新</summary>
         ${renderReleaseCards(task, releaseDetailsOpen)}
       </details>
-      ${renderConflictReview(task)}
+      ${renderReleaseConflict(task)}
       ${renderDeploymentRepair(task, releaseDetailsOpen)}
       ${canChooseDeployment ? renderDeploymentControls(task) : ""}
-      ${canRetry || canSkipReleaseStep ? `<div class="result-action-buttons">
-        ${canRetry ? '<button type="button" class="button primary" data-approval="retry">重试失败步骤</button>' : ""}
-        ${canSkipReleaseStep ? `<button type="button" class="button" id="skipReleaseStep" data-step-id="${escapeHTML(currentReleaseStep.id)}" data-step-name="${escapeHTML(currentReleaseStep.name)}" ${isCodexActive() ? "disabled" : ""}>跳过当前步骤</button>` : ""}
+      ${canRetry || canStartReleaseStep || canSkipReleaseStep ? `<div class="result-action-buttons">
+        ${canRetry || canStartReleaseStep ? `<button type="button" class="button primary" id="runReleaseStep" data-action="${canRetry ? "retry" : "start_release_step"}" data-step-id="${escapeHTML(currentReleaseStep.id)}" ${releaseControlsDisabled ? "disabled" : ""}>${canRetry ? "重试失败步骤" : "执行当前步骤"}</button>` : ""}
+        ${canSkipReleaseStep ? `<button type="button" class="button" id="skipReleaseStep" data-step-id="${escapeHTML(currentReleaseStep.id)}" data-step-name="${escapeHTML(currentReleaseStep.name)}" ${releaseControlsDisabled ? "disabled" : ""}>跳过当前步骤</button>` : ""}
       </div>` : ""}
       ${rounds.map((round, index) => {
         const key = `round-${index}`;
@@ -2019,10 +2032,29 @@ function syncReleaseCardHeights(steps) {
   releaseStepsObserver.observe(steps);
 }
 
+function renderRuntimeEvents(events = []) {
+  const timeline = $(".event-scrollbox");
+  const time = $(".event-panel-title time");
+  if (!timeline || !time) return;
+  const scrollTop = timeline.scrollTop;
+  let latestTimestamp = -Infinity;
+  timeline.innerHTML = (events || []).map((event) => {
+    const icon = runtimeEventIcon(event);
+    const date = new Date(event.createdAt);
+    const timestamp = date.getTime();
+    const valid = Number.isFinite(timestamp);
+    if (valid && timestamp > latestTimestamp) latestTimestamp = timestamp;
+    return `<div class="event"><span class="event-icon ${icon.style}" role="img" aria-label="${icon.label}">${icon.symbol}</span>
+    <div><p>${escapeHTML(event.message)}</p><time>${valid ? date.toLocaleString() : "时间未知"}</time></div></div>`;
+  }).join("") || '<div class="task-sub">暂无运行事件</div>';
+  time.textContent = Number.isFinite(latestTimestamp) ? new Date(latestTimestamp).toLocaleString() : "暂无事件";
+  timeline.scrollTop = scrollTop;
+}
+
 function renderWorkspace({ entering = false } = {}) {
   const task = state.selected;
   if (!task) return;
-  const inRelease = task.phase === "release" || (task.phase === "done" && task.result?.releaseStatus === "success");
+  const inRelease = task.phase === "release" || (task.phase === "done" && ["success", "skipped"].includes(task.result?.releaseStatus));
   const workspacePhase = inRelease ? "release" : task.phase;
   const selectedCodexMode = selectedWorkMode(task);
   const inPlan = displayPhase(task.phase) === "plan";
@@ -2053,6 +2085,7 @@ function renderWorkspace({ entering = false } = {}) {
   const currentPlanOpen = resultsOpen === undefined ? true : previousResults.querySelector(".result-original-plan")?.open ?? true;
   const detailsOpen = $(".workspace-details")?.classList.contains("is-open");
   const sidebarScrollTop = $(".workspace-details")?.scrollTop || 0;
+  const eventScrollTop = sameWorkspace ? $(".event-scrollbox")?.scrollTop || 0 : 0;
   const previousList = $(".conversation-list");
   const conversationTop = previousList && previousList.scrollHeight - previousList.clientHeight - previousList.scrollTop >= 16
     ? previousList.scrollTop : null;
@@ -2061,10 +2094,16 @@ function renderWorkspace({ entering = false } = {}) {
   const completed = isCompleted(task);
   const skippedReviewPhases = ["code_review", "risk_review"];
   const visiblePhases = repairFlow && !completed ? phases.filter((phase) => !skippedReviewPhases.includes(phase)) : phases;
+  const phaseName = phaseLabels[displayPhase(task.phase)];
+  const phaseBusy = task.status === "running" || task.codexActive || isCodexActive();
+  const canControlPhase = !isArchived(task) && !completed && Boolean(phaseName) && task.status !== "persistence_error";
+  const phaseRetry = ["ready", "stage_failed", "codex_error", "needs_review", "paused"].includes(task.status);
+  const skippedPhases = new Set(task.result?.skippedPhases || []);
   const phaseSteps = visiblePhases.map((phase, index) => {
+    const skipped = skippedPhases.has(phase) && phase !== displayPhase(task.phase);
     const done = completed || phases.indexOf(phase) < currentIndex;
-    return `<div class="phase-step ${done ? "done" : phase === displayPhase(task.phase) ? "active" : ""}">
-      <span class="num">${done ? "✓" : index + 1}</span>${phaseLabels[phase]}
+    return `<div class="phase-step ${skipped ? "skipped" : done ? "done" : phase === displayPhase(task.phase) ? "active" : ""}">
+      <span class="num">${skipped ? "–" : done ? "✓" : index + 1}</span>${phaseLabels[phase]}${skipped ? " · 已跳过" : ""}
     </div>${index < visiblePhases.length - 1 ? '<div class="phase-line"></div>' : ""}`;
   }).join("");
 
@@ -2074,24 +2113,12 @@ function renderWorkspace({ entering = false } = {}) {
     ? '<div class="archive-notice">任务已归档。Codex 会话没有停止；恢复任务后可以继续操作。</div>' : "";
   const releaseChatAvailable = canDiscussRelease(task);
   const completedChat = releaseChatAvailable && task.phase === "done";
-  const accessControl = releaseChatAvailable
-    ? `<button type="button" class="composer-option discussion-access-button" id="discussionAccess" title="切换工作台的会话工具权限">${hasDiscussionFullAccess() ? "完全访问" : "只读权限"}</button>`
-    : '<span class="composer-option" title="Codex 拥有本机进程权限，工具执行无需审批">完全访问</span>';
+  const accessControl = '<span class="composer-option" title="仅在收到明确写入指令或接口验收要求时执行写操作">完全访问</span>';
   const canConfigureCodex = releaseChatAvailable || (!isArchived(task) &&
-    ["plan", "development", "dev_review", "risk_review"].includes(displayPhase(task.phase)) &&
+    task.status !== "ready" && ["plan", "development", "dev_review", "risk_review"].includes(displayPhase(task.phase)) &&
     !["persistence_error", "release_failed"].includes(task.status) &&
     (task.status !== "needs_review" || task.phase === "development"));
   const gated = !canConfigureCodex || (inPlan && Boolean(task.approval) && selectedCodexMode === "plan" && !deferredPlanApproval(task));
-  const events = (task.events || []).map((event) => {
-    const icon = runtimeEventIcon(event);
-    return `<div class="event"><span class="event-icon ${icon.style}" role="img" aria-label="${icon.label}">${icon.symbol}</span>
-    <div><p>${escapeHTML(event.message)}</p><time>${Number.isFinite(new Date(event.createdAt).getTime()) ? new Date(event.createdAt).toLocaleString() : "时间未知"}</time></div></div>`;
-  }).join("");
-  const latestEvent = (task.events || []).reduce((latest, event) => {
-    const timestamp = new Date(event.createdAt).getTime();
-    return Number.isFinite(timestamp) && (!latest || timestamp > latest.timestamp) ? { timestamp, createdAt: event.createdAt } : latest;
-  }, null);
-  const latestEventTime = latestEvent ? new Date(latestEvent.createdAt).toLocaleString() : "暂无事件";
   const model = selectedCodexModel();
   const fastTier = fastServiceTier(model);
   const fastActive = Boolean(fastTier) && state.speedMode === "priority";
@@ -2111,10 +2138,10 @@ function renderWorkspace({ entering = false } = {}) {
     ${!inRiskReview && developmentReport?.implementation ? `<div class="result-plan"><strong>当前实现</strong><div class="conversation-text">${renderMarkdown(developmentReport.implementation, { hideResultHeadings: true })}</div></div>` : ""}
     ${!inRiskReview && developmentReport?.checks?.length ? `<div><strong>本轮验证</strong><ul>${developmentReport.checks.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul></div>` : ""}
     ${!inRiskReview && developmentReport?.limitations?.length ? `<div><strong>已知限制</strong><ul>${developmentReport.limitations.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul></div>` : ""}
-    ${task.result?.reviewSummary ? `<div class="result-plan"><strong>Code Review 报告</strong><div class="conversation-text">${renderMarkdown(task.result.reviewSummary)}</div></div>` : ""}
+    ${inRiskReview && task.result?.reviewSummary ? `<div class="result-plan"><strong>Code Review 报告</strong><div class="conversation-text">${renderMarkdown(task.result.reviewSummary)}</div></div>` : ""}
     ${!inRiskReview && (task.result?.changes || []).length ? `<div><strong>改动</strong><ul>${task.result.changes.map((item) => `<li>${escapeHTML(item.file)}：${escapeHTML(item.summary)}</li>`).join("")}</ul></div>` : ""}
-    ${(task.result?.checks || []).length ? `<div><strong>检查结果</strong><ul>${task.result.checks.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul></div>` : ""}
-    ${risks.length && !task.result?.deploymentRepairPendingReview ? `<div><strong>风险与处置</strong>${risks.map((risk) => renderRiskCard(
+    ${inRiskReview && (task.result?.checks || []).length ? `<div><strong>检查结果</strong><ul>${task.result.checks.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul></div>` : ""}
+    ${inRiskReview && risks.length ? `<div><strong>风险与处置</strong>${risks.map((risk) => renderRiskCard(
       risk, canReviewRisks && isPendingRisk(risk), riskDrafts?.get(risk.id), riskControlsDisabled
     )).join("")}</div>` : ""}
     ${canReviewRisks ? `<div class="result-action-buttons risk-review-actions">
@@ -2132,21 +2159,27 @@ function renderWorkspace({ entering = false } = {}) {
         <textarea id="developmentRevisionInput" rows="3" required placeholder="填写本轮需要修改的内容">${escapeHTML(state.revisionDrafts.get(task.id) || "")}</textarea>
       </form>
       <div class="result-action-buttons">
-        <button type="button" class="button primary result-accept" data-approval="accept">${task.result?.deploymentRepairPendingReview ? "验收并开始自动发布" : "验收并启动 Code Review"}</button>
+        <button type="button" class="button primary result-accept" data-approval="accept">${task.result?.deploymentRepairPendingReview ? "验收并开始自动发布" : "验收并进入 Code Review"}</button>
         <button type="submit" id="submitDevelopmentRevision" form="developmentRevisionForm" class="button result-accept">确认修改意见</button>
       </div>
     </div>` : ""}
   </div></details>`;
-  const resultVisible = currentIndex > phases.indexOf("development");
+  const resultVisible = inRelease
+    ? (completed || !["ready", "stage_failed"].includes(task.status))
+    : !phaseBusy && ["dev_review", "risk_review"].includes(task.phase) &&
+      (task.status === "waiting_user" || isArchived(task));
+  const phaseActions = canControlPhase ? `
+    ${phaseRetry ? `<button type="button" class="button primary" id="retryPhase" ${phaseBusy ? "disabled" : ""}>${task.status === "ready" ? "开始当前阶段" : "重试当前阶段"}</button>` : ""}
+    <button type="button" class="button" id="skipPhase" ${phaseBusy ? 'disabled title="请先结束当前执行"' : ""}>跳过当前阶段</button>` : "";
 
-  $("#workspace").innerHTML = `<div class="workspace-head"><div class="workspace-heading"><h2>${escapeHTML(task.title)}</h2><p>${escapeHTML(task.repositoryPath)}</p></div><div class="workspace-actions"><button type="button" class="button" id="releaseSessionLock" title="关闭当前任务的 Codex 会话并释放写入锁" ${!task.codexThreadId || task.codexActive || isCodexActive() ? "disabled" : ""}>释放会话写入锁</button><button type="button" class="button refresh-workspace-button" id="refreshWorkspace" aria-label="刷新" title="刷新"><span class="refresh-icon" aria-hidden="true">↻</span></button><button type="button" class="button" id="toggleWorkspaceDetails" aria-expanded="false" aria-controls="workspaceDetails">运行事件</button><button class="button ${isArchived(task) ? "" : "archive-button"}" id="toggleArchive">${isArchived(task) ? "恢复任务" : "归档任务"}</button></div></div><div class="phasebar">${phaseSteps}</div>${archivedNotice}
+  $("#workspace").innerHTML = `<div class="workspace-head"><div class="workspace-heading"><h2>${escapeHTML(task.title)}</h2><p>${escapeHTML(task.repositoryPath)}</p></div><div class="workspace-actions">${phaseActions}<button type="button" class="button" id="releaseSessionLock" title="关闭当前任务的 Codex 会话并释放写入锁" ${!task.codexThreadId || task.codexActive || isCodexActive() ? "disabled" : ""}>释放会话写入锁</button><button type="button" class="button refresh-workspace-button" id="refreshWorkspace" aria-label="刷新" title="刷新"><span class="refresh-icon" aria-hidden="true">↻</span></button><button type="button" class="button" id="toggleWorkspaceDetails" aria-expanded="false" aria-controls="workspaceDetails">运行事件</button><button class="button ${isArchived(task) ? "" : "archive-button"}" id="toggleArchive">${isArchived(task) ? "恢复任务" : "归档任务"}</button></div></div><div class="phasebar">${phaseSteps}</div>${archivedNotice}
     <div class="workspace-grid"><div><div id="approvalSlot">${blocker}</div>${resultVisible ? result : ""}
       <section class="workspace-panel conversation-panel ${conversationOpen ? "" : "is-collapsed"}"><button type="button" class="panel-title conversation-toggle" aria-controls="conversationBody" aria-expanded="${conversationOpen}">Codex 会话</button><div id="conversationUsageNotice" class="conversation-usage-notice" role="status" hidden>${usageLimitMessage}</div><div class="panel-body conversation-list" id="conversationBody">
         ${state.conversationError ? `<div class="form-error">无法从 Codex 读取会话：${escapeHTML(state.conversationError)}</div>` : '<div class="task-sub">会话中暂无消息</div>'}
       </div></section>
       <div class="composer"><div class="attachment-list">${state.attachments.map((image, index) => `<span class="attachment-chip"><img src="${image.dataURL}" alt="${escapeHTML(image.name)}"><button type="button" data-remove-attachment="${index}" aria-label="移除图片">×</button></span>`).join("")}</div><textarea id="messageInput" required placeholder="${isArchived(task) ? "请先恢复任务再继续会话" : completedChat ? "向 Codex 提问，或说明需要修复的问题…" : releaseChatAvailable ? "向 Codex 询问当前发布情况…" : task.phase === "development" ? "Codex 执行中，可发送补充要求或引导…" : "继续向 Codex 提交任务指令…"}" ${gated ? "disabled" : ""}>${escapeHTML(state.draft)}</textarea>
-      <div class="composer-settings"><div class="composer-add-wrap"><button type="button" class="composer-plus" id="toggleAttachmentMenu" aria-label="更多选项" ${gated ? "disabled" : ""}>＋</button>${state.attachmentMenuOpen ? '<div class="attachment-menu"><button type="button" id="chooseImage">选择图片</button></div>' : ""}</div><input id="fileInput" type="file" accept="image/*" multiple hidden>${accessControl}${modeControl}<span class="composer-separator"></span>${modelPicker}<button type="button" id="toggleSpeed" class="speed-button ${fastActive ? "active" : ""}" aria-pressed="${fastActive}" title="${fastTier ? `${fastModeDescription(fastTier)}下一轮生效。` : "当前模型不支持快速模式"}" ${!canConfigureCodex || state.codexModelsLoading || !fastTier ? "disabled" : ""}><span aria-hidden="true">${fastActive ? "⚡" : "◷"}</span><span>${fastActive ? "快速" : "普通"}</span></button><button class="button primary" id="sendMessage" aria-label="发送消息" ${gated ? "disabled" : ""}>↑</button></div></div>
-    </div><aside class="workspace-details" id="workspaceDetails"><section class="workspace-panel event-side-card"><div class="panel-title event-panel-title"><span>运行事件</span><time>${escapeHTML(latestEventTime)}</time></div><div class="panel-body timeline event-scrollbox">${events || '<div class="task-sub">暂无运行事件</div>'}</div></section></aside></div>`;
+      <div class="composer-settings"><div class="composer-add-wrap"><button type="button" class="composer-plus" id="toggleAttachmentMenu" aria-label="更多选项" ${gated ? "disabled" : ""}>＋</button>${state.attachmentMenuOpen ? '<div class="attachment-menu"><button type="button" id="chooseImage">选择图片</button></div>' : ""}</div><input id="fileInput" type="file" accept="${messageImageTypes.join(",")}" multiple hidden>${accessControl}${modeControl}<span class="composer-separator"></span>${modelPicker}<button type="button" id="toggleSpeed" class="speed-button ${fastActive ? "active" : ""}" aria-pressed="${fastActive}" title="${fastTier ? `${fastModeDescription(fastTier)}下一轮生效。` : "当前模型不支持快速模式"}" ${!canConfigureCodex || state.codexModelsLoading || !fastTier ? "disabled" : ""}><span aria-hidden="true">${fastActive ? "⚡" : "◷"}</span><span>${fastActive ? "快速" : "普通"}</span></button><button class="button primary" id="sendMessage" aria-label="发送消息" ${gated ? "disabled" : ""}>↑</button></div></div>
+    </div><aside class="workspace-details" id="workspaceDetails"><section class="workspace-panel event-side-card"><div class="panel-title event-panel-title"><span>运行事件</span><time></time></div><div class="panel-body timeline event-scrollbox"></div></section></aside></div>`;
 
   renderConversationUsageNotice();
   const workspace = $("#workspace");
@@ -2243,7 +2276,13 @@ function renderWorkspace({ entering = false } = {}) {
   };
   setDetailsOpen(Boolean(detailsOpen));
   details.scrollTop = sidebarScrollTop;
-  detailsButton.addEventListener("click", () => setDetailsOpen(!details.classList.contains("is-open")));
+  renderRuntimeEvents(task.events);
+  details.querySelector(".event-scrollbox").scrollTop = eventScrollTop;
+  detailsButton.addEventListener("click", () => {
+    const open = !details.classList.contains("is-open");
+    setDetailsOpen(open);
+    if (open) void refreshVisibleTasks();
+  });
 
   $("#codexWorkMode")?.addEventListener("click", () => {
     if (selectedCodexMode === "plan" && task.approval?.id) {
@@ -2255,17 +2294,6 @@ function renderWorkspace({ entering = false } = {}) {
   });
   $("#sendMessage").dataset.gated = String(gated);
   $("#messageInput").dataset.phaseGated = String(gated);
-  $("#discussionAccess")?.addEventListener("click", async () => {
-    if (hasDiscussionFullAccess()) {
-      localStorage.setItem(discussionAccessKey, "false");
-    } else {
-      const confirmed = await confirmNearButton("#discussionAccess", "为工作台开启完全访问？", "适用的任务会话共用此权限。Codex 可以通过 SSH 访问测试服，并使用本机和远端账号权限。设置会保留，直到你手动切回只读权限。", "开启完全访问");
-      if (!confirmed || state.selected?.id !== task.id || !canDiscussRelease(state.selected) || isCodexActive() || state.sendingMessage) return;
-      localStorage.setItem(discussionAccessKey, "true");
-    }
-    updateDiscussionAccess();
-    $("#discussionAccess")?.focus();
-  });
   renderConversation(false, conversationTop);
   if (resultsOpen || (inRelease && previousReleasePanel)) {
     center.scrollTop = centerWasAtBottom ? center.scrollHeight : centerScrollTop;
@@ -2287,13 +2315,38 @@ function renderWorkspace({ entering = false } = {}) {
   const sendButton = $("#sendMessage");
   bindRequestClick(sendButton, () => isCodexActive() ? stopCodex() : sendMessage(), `${task.id}:send-message`);
   $("#toggleAttachmentMenu")?.addEventListener("click", () => { state.attachmentMenuOpen = !state.attachmentMenuOpen; renderWorkspace(); });
-  $("#chooseImage")?.addEventListener("click", () => { state.attachmentMenuOpen = false; $("#fileInput")?.click(); });
-  $("#fileInput")?.addEventListener("change", (event) => {
-    [...event.target.files].forEach((file) => {
-      const reader = new FileReader();
-      reader.onload = () => { state.attachments.push({ name: file.name, dataURL: reader.result }); renderWorkspace(); };
-      reader.readAsDataURL(file);
-    });
+  $("#chooseImage")?.addEventListener("click", () => $("#fileInput")?.click());
+  $("#fileInput")?.addEventListener("change", async (event) => {
+    const files = [...event.target.files];
+    event.target.value = "";
+    if (!files.length) return;
+    if (state.attachments.length + files.length > 4) {
+      alert("每条消息最多添加 4 张图片");
+      return;
+    }
+    if (files.some((file) => !messageImageTypes.includes(file.type) || file.size > 5 * 1024 * 1024)) {
+      alert("请选择不超过 5 MB 的 PNG、JPEG、GIF 或 WebP 图片");
+      return;
+    }
+    try {
+      const images = await Promise.all(files.map((file) => new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve({ name: file.name, dataURL: reader.result });
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      })));
+      if (state.selected?.id !== task.id) return;
+      if (state.attachments.length + images.length > 4) {
+        alert("每条消息最多添加 4 张图片");
+        return;
+      }
+      state.attachments.push(...images);
+      state.attachmentMenuOpen = false;
+      renderWorkspace();
+      $("#messageInput")?.focus();
+    } catch {
+      alert("无法读取所选图片");
+    }
   });
   $("#workspace").querySelectorAll("[data-remove-attachment]").forEach((button) => button.addEventListener("click", () => { state.attachments.splice(Number(button.dataset.removeAttachment), 1); renderWorkspace(); }));
   $("#toggleModelMenu")?.addEventListener("click", () => setModelMenuOpen(!state.modelMenuOpen));
@@ -2385,64 +2438,36 @@ function renderWorkspace({ entering = false } = {}) {
     }
     void runButtonRequest(repairButton, () => sendApproval("fix_deployment", comment));
   });
-  const conflictForm = $("#releaseConflictForm");
-  conflictForm?.querySelectorAll("[data-conflict-path]").forEach((card) => {
-    const field = card.querySelector("textarea");
-    if (!field) return;
-    const adoptButton = card.querySelector("[data-adopt-conflict]");
-    const save = (adopted) => {
-      field.setCustomValidity("");
-      const key = releaseConflictKey(task);
-      const drafts = state.releaseConflictDrafts.get(key) || new Map();
-      drafts.set(card.dataset.conflictPath, { value: field.value, adopted });
-      state.releaseConflictDrafts.set(key, drafts);
-    };
-    field.addEventListener("input", () => save(false));
-    adoptButton.addEventListener("click", () => {
-      const adopted = adoptButton.getAttribute("aria-pressed") !== "true";
-      if (adopted) {
-        field.value = [...card.querySelectorAll(".release-conflict-suggestion > li")]
-          .map((item, index) => `${index + 1}. ${item.textContent}`).join("\n");
-      }
-      adoptButton.setAttribute("aria-pressed", String(adopted));
-      adoptButton.textContent = adopted ? "已采纳建议" : "采纳建议";
-      field.hidden = adopted;
-      save(adopted);
-      if (!adopted) field.focus();
-    });
-  });
-  const conflictButton = conflictForm?.querySelector('button[type="submit"]');
-  trackRequestButton(conflictButton, `${task.id}:resolve-conflict`);
-  conflictForm?.addEventListener("submit", (event) => {
-    event.preventDefault();
-    const opinions = [];
-    for (const card of conflictForm.querySelectorAll("[data-conflict-path]")) {
-      const field = card.querySelector("textarea");
-      if (!field.value.trim()) {
-        field.setCustomValidity("请填写冲突解决意见");
-        field.reportValidity();
-        return;
-      }
-      opinions.push(`文件 ${card.dataset.conflictPath}\n${field.value.trim()}`);
-    }
-    void runButtonRequest(conflictButton, () => sendApproval("resolve_conflict", opinions.join("\n\n")));
-  });
   $("#workspace").querySelectorAll("[data-approval]").forEach((button) => {
     bindRequestClick(button, () => sendApproval(button.dataset.approval), `${task.id}:approval:${button.dataset.approval}`);
   });
+  bindRequestClick($("#retryPhase"), () => sendApproval("retry_phase", phaseName, undefined, task.phase), `${task.id}:retry-phase`);
+  const skipPhaseButton = $("#skipPhase");
+  trackRequestButton(skipPhaseButton, `${task.id}:skip-phase`);
+  skipPhaseButton?.addEventListener("click", async () => {
+    const confirmed = await confirmNearButton("#skipPhase", `跳过「${phaseName}」？`,
+      task.phase === "release" ? "剩余发布步骤将标为已跳过，任务将结束。" : "当前阶段将标为已跳过，然后进入下一阶段。",
+      "确认跳过");
+    const current = $("#skipPhase");
+    if (!confirmed || state.selected?.id !== task.id || state.selected.phase !== task.phase || !current || current.disabled || isCodexActive()) return;
+    void runButtonRequest(current, () => sendApproval("skip_phase", phaseName, undefined, task.phase));
+  });
+  const runReleaseButton = $("#runReleaseStep");
+  bindRequestClick(runReleaseButton, () => sendApproval(runReleaseButton.dataset.action, "", runReleaseButton.dataset.stepId), `${task.id}:run-release-step`);
   const skipReleaseButton = $("#skipReleaseStep");
   trackRequestButton(skipReleaseButton, `${task.id}:skip-release-step`);
   skipReleaseButton?.addEventListener("click", async () => {
     const { stepId, stepName } = skipReleaseButton.dataset;
     const confirmed = await confirmNearButton("#skipReleaseStep", `跳过「${stepName}」？`,
-      "请确认你已手动完成。工作台会将此步骤标为已跳过，然后进入下一步。若这是最后一步，任务将标为已完成。",
+      "工作台会将此步骤标为已跳过，然后进入下一步。若这是最后一步，任务将标为已完成。",
       "确认跳过");
     const current = $("#skipReleaseStep");
     if (!confirmed || state.selected?.id !== task.id || current?.dataset.stepId !== stepId || current.disabled || isCodexActive()) return;
     void runButtonRequest(current, () => sendApproval("skip_release_step", stepName, stepId));
   });
   $("#workspace").querySelectorAll("[data-open-deployment-log]").forEach((button) => {
-    bindRequestClick(button, () => openDeploymentLog(task, button.dataset.openDeploymentLog, button.dataset.releaseRoundIndex), `${task.id}:deployment-log:${button.dataset.releaseRoundIndex}:${button.dataset.openDeploymentLog}`);
+    const { openDeploymentLog: stepID, releaseRoundIndex, releaseAttemptIndex } = button.dataset;
+    bindRequestClick(button, () => openDeploymentLog(task, stepID, releaseRoundIndex, releaseAttemptIndex), `${task.id}:deployment-log:${releaseRoundIndex}:${stepID}:${releaseAttemptIndex}`);
   });
   bindRequestClick($("#releaseSessionLock"), async () => {
     try {
@@ -2462,7 +2487,9 @@ async function sendMessage({ revision = false } = {}) {
   if (state.codexRestarting || state.sendingMessage || state.pendingUserInput) return;
   const input = $(revision ? "#developmentRevisionInput" : "#messageInput");
   if (!input || input.disabled) return;
-  const message = input.value.trim();
+  const draft = input.value.trim();
+  const attachments = revision ? [] : state.attachments;
+  const message = draft || (attachments.length ? "请分析附件图片。" : "");
   if (!message) {
     input.setCustomValidity("请输入消息内容后再发送");
     input.reportValidity();
@@ -2474,10 +2501,13 @@ async function sendMessage({ revision = false } = {}) {
   const taskID = task.id;
   const mode = revision ? "default" : selectedWorkMode(task);
   const approvalID = mode === "plan" && displayPhase(task.phase) === "plan" ? deferredPlanApproval(task) : "";
+  if (approvalID && attachments.length) {
+    alert("方案审批意见仅支持文字。请切换到默认问答模式发送图片。");
+    return;
+  }
   const wasActive = isCodexActive();
   const releaseChat = canDiscussRelease(task);
   if (releaseChat && wasActive) return;
-  const discussionFullAccess = releaseChat && hasDiscussionFullAccess();
   sendUsageLimits.delete(taskID);
   renderConversationUsageNotice();
   state.sendingMessage = true;
@@ -2494,7 +2524,7 @@ async function sendMessage({ revision = false } = {}) {
     collapseExecutionDetails(previousReply);
     previousReply.streaming = false;
   }
-  const optimisticMessage = appendUserMessage(message);
+  const optimisticMessage = appendUserMessage(message, attachments);
   if (releaseChat) {
     const panel = $(".conversation-panel");
     panel?.classList.remove("is-collapsed");
@@ -2516,6 +2546,7 @@ async function sendMessage({ revision = false } = {}) {
   } else {
     state.draft = "";
     state.attachments = [];
+    if (attachments.length) renderWorkspace();
   }
   input.value = "";
   try {
@@ -2526,7 +2557,12 @@ async function sendMessage({ revision = false } = {}) {
       });
       if (state.selected?.id === taskID) state.approvalDraft = "";
     } else {
-      await api(`/api/tasks/${taskID}/messages`, { method: "POST", body: JSON.stringify({ message, mode, discussionFullAccess, ...turnPreferences() }) });
+      const sent = await api(`/api/tasks/${taskID}/messages`, { method: "POST", body: JSON.stringify({ message, ...(attachments.length ? { images: attachments.map((image) => image.dataURL) } : {}), mode, ...turnPreferences() }) });
+      if (sent?.images?.length) {
+        optimisticMessage.images = sent.images;
+        delete optimisticMessage.imagePreviews;
+        if (state.selected?.id === taskID) renderConversation();
+      }
     }
     if (wasActive) {
       state.sendingMessage = false;
@@ -2557,10 +2593,16 @@ async function sendMessage({ revision = false } = {}) {
     }
     removeConversationMessage(optimisticMessage);
     if (revision) state.revisionDrafts.set(taskID, message);
-    else state.draft = message;
+    else if (state.selected?.id === taskID) {
+      state.draft = draft;
+      if (attachments.length) {
+        state.attachments = [...attachments, ...state.attachments].slice(0, 4);
+        renderWorkspace();
+      }
+    }
     if (state.selected?.id === taskID) {
       const restoredInput = $(revision ? "#developmentRevisionInput" : "#messageInput");
-      if (restoredInput) restoredInput.value = message;
+      if (restoredInput) restoredInput.value = draft;
     }
     if (/usage limit|usage_limit_reached/i.test(error.message)) {
       sendUsageLimits.add(taskID);
@@ -2621,17 +2663,20 @@ function approvalMessage(action, comment) {
       return comment ? `修改意见：\n${comment}` : "我要求修改开发方案。";
     case "accept":
       return state.selected?.result?.deploymentRepairPendingReview
-        ? "我已验收部署修复结果，开始自动发布。" : "我已验收开发结果，开始 Code Review。";
+        ? "我已验收部署修复结果，开始自动发布。" : "我已验收开发结果，进入 Code Review。";
     case "confirm":
       return "我已确认风险处理完成，开始发布。";
     case "retry":
       return "我已发起发布重试。";
     case "skip_release_step":
-      return `我已手动完成「${comment}」，确认跳过工作台执行。`;
+    case "skip_phase":
+      return `我已跳过「${comment}」。`;
+    case "retry_phase":
+      return `我已请求执行「${comment}」。`;
+    case "start_release_step":
+      return "我已确认执行当前发布步骤。";
     case "resolve_conflict":
-      return conflictConfirmationText;
-    case "analyze_conflict":
-      return "我已请求 Codex 分析合并冲突。";
+      return "我已重试自动解决合并冲突。";
     case "deploy_default":
       return "我已选择按默认方式构建与部署。";
     case "deploy_with_args":
@@ -2643,7 +2688,7 @@ function approvalMessage(action, comment) {
   }
 }
 
-async function sendApproval(action, conflictComment, releaseStepId) {
+async function sendApproval(action, conflictComment, releaseStepId, expectedPhase) {
   const taskID = state.selected.id;
   if (state.submittingApproval === taskID) return;
   const field = $("#approvalComment");
@@ -2679,7 +2724,8 @@ async function sendApproval(action, conflictComment, releaseStepId) {
         planReply,
         deploymentArgs,
         releaseStepId,
-        ...(["approve", "request_changes", "accept", "fix_deployment"].includes(action) ? turnPreferences() : {}),
+        expectedPhase,
+        ...(["retry_phase", "approve", "request_changes", "accept", "fix_deployment"].includes(action) ? turnPreferences() : {}),
       }),
     });
     if (state.selected?.id === taskID) state.approvalDraft = "";
@@ -2689,7 +2735,7 @@ async function sendApproval(action, conflictComment, releaseStepId) {
   } catch (error) {
     if (state.selected?.id === taskID) {
       removeConversationMessage(optimisticMessage);
-      if (["approve", "retry", "resolve_conflict"].includes(action)) await refreshSelectedTask(taskID);
+      if (["approve", "accept", "retry", "retry_phase", "start_release_step", "resolve_conflict"].includes(action)) await refreshSelectedTask(taskID);
     }
     alert(error.message);
   } finally {
@@ -2713,11 +2759,14 @@ async function sendRiskDecisions() {
 
   state.submittingApproval = task.id;
   renderWorkspace();
-  const optimisticMessage = fixes.length ? appendUserMessage(`本轮风险整改意见：\n${fixes.join("\n\n")}`) : null;
+  const action = fixes.length ? "submit_risks" : "confirm";
+  const optimisticMessage = appendUserMessage(fixes.length
+    ? `本轮风险整改意见：\n${fixes.join("\n\n")}`
+    : approvalMessage(action));
   try {
     await api(`/api/tasks/${task.id}/approvals`, {
       method: "POST",
-      body: JSON.stringify({ action: "submit_risks", riskDecisions, ...turnPreferences() }),
+      body: JSON.stringify({ action, riskDecisions, ...turnPreferences() }),
     });
     state.riskDrafts.delete(task.id);
     await refreshSelectedTask(task.id);
