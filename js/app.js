@@ -317,7 +317,7 @@ function planReviewHTML() {
     <h3>确认此方案，还是需要修改？</h3>
     <textarea id="approvalComment" aria-label="方案修改意见" rows="2" placeholder="要求修改时，请填写修改意见" ${disabled}>${escapeHTML(state.approvalDraft)}</textarea>
     <div class="modal-actions"><button type="button" class="button" data-plan-approval="request_changes" ${disabled}>要求修改</button>
-    <button type="button" class="button primary" data-plan-approval="approve" ${disabled}>确认方案</button></div>
+    <button type="button" class="button primary" data-plan-approval="approve" ${disabled}>确认并开始开发</button></div>
   </section>`;
 }
 
@@ -2031,7 +2031,7 @@ function renderReleasePanel(task, open, releaseDetailsOpen = new Set()) {
       ${renderDeploymentRepair(task, releaseDetailsOpen)}
       ${canChooseDeployment ? renderDeploymentControls(task) : ""}
       ${canRetry || canStartReleaseStep || canSkipReleaseStep ? `<div class="result-action-buttons">
-        ${canRetry || canStartReleaseStep ? `<button type="button" class="button primary" id="runReleaseStep" data-action="${canRetry ? "retry" : "start_release_step"}" data-step-id="${escapeHTML(currentReleaseStep.id)}" ${releaseControlsDisabled ? "disabled" : ""}>${canRetry ? "重试失败步骤" : "执行当前步骤"}</button>` : ""}
+        ${canRetry || canStartReleaseStep ? `<button type="button" class="button primary" id="runReleaseStep" data-action="${canRetry ? "retry" : "start_release_step"}" data-step-id="${escapeHTML(currentReleaseStep.id)}" ${releaseControlsDisabled ? "disabled" : ""}>${canRetry ? "重试失败步骤" : "继续旧发布"}</button>` : ""}
         ${canSkipReleaseStep ? `<button type="button" class="button" id="skipReleaseStep" data-step-id="${escapeHTML(currentReleaseStep.id)}" data-step-name="${escapeHTML(currentReleaseStep.name)}" ${releaseControlsDisabled ? "disabled" : ""}>跳过当前步骤</button>` : ""}
       </div>` : ""}
       ${rounds.map((round, index) => {
@@ -2195,7 +2195,7 @@ function renderWorkspace({ entering = false } = {}) {
         <textarea id="developmentRevisionInput" rows="3" required placeholder="填写本轮需要修改的内容">${escapeHTML(state.revisionDrafts.get(task.id) || "")}</textarea>
       </form>
       <div class="result-action-buttons">
-        <button type="button" class="button primary result-accept" data-approval="accept">${task.result?.deploymentRepairPendingReview ? "验收并开始自动发布" : "验收并进入 Code Review"}</button>
+        <button type="button" class="button primary result-accept" data-approval="accept">${task.result?.deploymentRepairPendingReview ? "验收并开始自动发布" : "验收并启动 Code Review"}</button>
         <button type="submit" id="submitDevelopmentRevision" form="developmentRevisionForm" class="button result-accept">确认修改意见</button>
       </div>
     </div>` : ""}
@@ -2205,7 +2205,7 @@ function renderWorkspace({ entering = false } = {}) {
     : !phaseBusy && ["dev_review", "risk_review"].includes(task.phase) &&
       (task.status === "waiting_user" || isArchived(task));
   const phaseActions = canControlPhase ? `
-    ${phaseRetry ? `<button type="button" class="button primary" id="retryPhase" ${phaseBusy ? "disabled" : ""}>${task.status === "ready" ? "开始当前阶段" : "重试当前阶段"}</button>` : ""}
+    ${phaseRetry ? `<button type="button" class="button primary" id="retryPhase" ${phaseBusy ? "disabled" : ""}>重试当前阶段</button>` : ""}
     <button type="button" class="button" id="skipPhase" ${phaseBusy ? 'disabled title="请先结束当前执行"' : ""}>跳过当前阶段</button>` : "";
 
   $("#workspace").innerHTML = `<div class="workspace-head"><div class="workspace-heading"><h2>${escapeHTML(task.title)}</h2><p>${escapeHTML(task.repositoryPath)}</p></div><div class="workspace-actions">${phaseActions}<button type="button" class="button" id="releaseSessionLock" title="关闭当前任务的 Codex 会话并释放写入锁" ${!task.codexThreadId || task.codexActive || isCodexActive() ? "disabled" : ""}>释放会话写入锁</button><button type="button" class="button refresh-workspace-button" id="refreshWorkspace" aria-label="刷新" title="刷新"><span class="refresh-icon" aria-hidden="true">↻</span></button><button type="button" class="button" id="toggleWorkspaceDetails" aria-expanded="false" aria-controls="workspaceDetails">运行事件</button><button class="button ${isArchived(task) ? "" : "archive-button"}" id="toggleArchive">${isArchived(task) ? "恢复任务" : "归档任务"}</button></div></div><div class="phasebar">${phaseSteps}</div>${archivedNotice}
@@ -2492,7 +2492,8 @@ function renderWorkspace({ entering = false } = {}) {
   trackRequestButton(skipPhaseButton, `${task.id}:skip-phase`);
   skipPhaseButton?.addEventListener("click", async () => {
     const confirmed = await confirmNearButton("#skipPhase", `跳过「${phaseName}」？`,
-      task.phase === "release" ? "剩余发布步骤将标为已跳过，任务将结束。" : "当前阶段将标为已跳过，然后进入下一阶段。",
+      task.phase === "release" ? "剩余发布步骤将标为已跳过，任务将结束。" :
+        task.phase === "risk_review" ? "跳过风险审核并自动开始发布。" : "当前阶段将标为已跳过，工作台会自动进入下一阶段。",
       "确认跳过");
     const current = $("#skipPhase");
     if (!confirmed || state.selected?.id !== task.id || state.selected.phase !== task.phase || !current || current.disabled || isCodexActive()) return;
@@ -2781,7 +2782,7 @@ async function sendApproval(action, conflictComment, releaseStepId, expectedPhas
   } catch (error) {
     if (state.selected?.id === taskID) {
       removeConversationMessage(optimisticMessage);
-      if (["approve", "accept", "retry", "retry_phase", "start_release_step", "resolve_conflict"].includes(action)) await refreshSelectedTask(taskID);
+      if (["approve", "accept", "retry", "retry_phase", "skip_phase", "start_release_step", "resolve_conflict"].includes(action)) await refreshSelectedTask(taskID);
     }
     alert(error.message);
   } finally {
