@@ -228,6 +228,19 @@ function conversationImagesHTML(message) {
     `<img src="${escapeHTML(image.dataURL)}" alt="${escapeHTML(image.name)}" loading="lazy">`).join("")}</div>`;
 }
 
+const messageTimeFormat = new Intl.DateTimeFormat("zh-CN", {
+  year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
+});
+const copyMessageIcon = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true"><rect x="2" y="5" width="9" height="9" rx="1.8"/><path d="M5 5V3.8A1.8 1.8 0 0 1 6.8 2h5.4A1.8 1.8 0 0 1 14 3.8v5.4A1.8 1.8 0 0 1 12.2 11H11"/></svg>';
+
+function conversationFooterHTML(message, text) {
+  const stamp = message.createdAt ? new Date(message.createdAt) : null;
+  const time = stamp && !Number.isNaN(stamp.getTime())
+    ? `<time datetime="${stamp.toISOString()}">${messageTimeFormat.format(stamp)}</time>`
+    : '<span>时间未记录</span>';
+  return `<div class="conversation-meta">${time}${text ? `<button type="button" class="copy-message" aria-label="复制消息文本" title="复制消息文本">${copyMessageIcon}</button>` : ""}</div>`;
+}
+
 function conversationHTML() {
   let conflictResolution = false;
   const messages = [];
@@ -237,7 +250,7 @@ function conversationHTML() {
       if (confirmation && conflictResolution) continue;
       conflictResolution = confirmation;
       if (confirmation) {
-        messages.push({ message: { role: "user" }, text: conflictConfirmationText });
+        messages.push({ message, text: conflictConfirmationText });
         continue;
       }
     }
@@ -246,9 +259,9 @@ function conversationHTML() {
   return messages
     .filter(({ message, text }) => message.role !== "system" || text !== "工作台自动续跑开发")
     .filter(({ message, text }) => text || message.streaming || message.steps?.length || message.images?.length || message.imagePreviews?.length)
-    .map(({ message, text }) => message.role === "system" ? `<div class="conversation-notice" role="status">${escapeHTML(text)}</div>` : `<div class="conversation-message ${message.role === "user" ? "user" : "codex"}${message.streaming ? " streaming" : ""}">
+    .map(({ message, text }) => message.role === "system" ? `<div class="conversation-notice" role="status">${escapeHTML(text)}</div>` : `<div class="conversation-entry ${message.role === "user" ? "user" : "codex"}"><div class="conversation-message ${message.role === "user" ? "user" : "codex"}${message.streaming ? " streaming" : ""}">
     ${message.role === "user" ? "" : `<div class="conversation-role">Codex</div>`}${executionStepsHTML(message)}${text ? `<div class="conversation-text">${renderMarkdown(text)}</div>` : ""}${conversationImagesHTML(message)}${message.streaming ? `<div class="codex-activity"><span class="activity-orb"></span><span class="activity-label">${fileChangeLabelHTML(message.activity) || escapeHTML(message.activity || "思考中")}</span><span class="activity-dots"><i></i><i></i><i></i></span></div>` : ""}
-  </div>`).join("") + userInputHTML();
+  </div>${conversationFooterHTML(message, text)}</div>`).join("") + userInputHTML();
 }
 
 function isQuestionAnswerPrompt(text = "") {
@@ -350,6 +363,22 @@ function renderConversation(forceBottom = false, restoredTop = null) {
   } else if (state.sendingMessage) {
     list.insertAdjacentHTML("beforeend", '<div class="conversation-message codex" role="status"><div class="conversation-role">Codex</div><div class="codex-activity"><span class="activity-orb"></span><span class="activity-label">消息已提交，正在连接 Codex 并等待开始处理…</span><span class="activity-dots"><i></i><i></i><i></i></span></div></div>');
   }
+  list.querySelectorAll(".copy-message").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const text = button.closest(".conversation-entry").querySelector(".conversation-text").innerText;
+      try {
+        await navigator.clipboard.writeText(text);
+        button.dataset.feedback = "已复制";
+      } catch {
+        button.dataset.feedback = "复制失败";
+      }
+      button.setAttribute("aria-label", button.dataset.feedback);
+      window.setTimeout(() => {
+        delete button.dataset.feedback;
+        button.setAttribute("aria-label", "复制消息文本");
+      }, 1500);
+    });
+  });
   list.insertAdjacentHTML("beforeend", planReviewHTML());
   const approvalComment = list.querySelector("#approvalComment");
   approvalComment?.addEventListener("input", () => {
@@ -418,6 +447,7 @@ function startConversationStream(taskID) {
       return;
     }
     state.conversationError = "";
+    const messageTime = update.createdAt || new Date().toISOString();
     if (update.type === "process_exited") {
       state.codexActive = false;
       state.codexRestarting = false;
@@ -425,7 +455,7 @@ function startConversationStream(taskID) {
       state.stoppingTaskID = null;
       state.conversation.forEach((message) => { message.streaming = false; });
       state.activeStreamMessage = null;
-      state.conversation.push({ role: "codex", text: update.text || "Codex 进程已退出，发送消息以恢复" });
+      state.conversation.push({ role: "codex", createdAt: messageTime, text: update.text || "Codex 进程已退出，发送消息以恢复" });
       void refreshSelectedTask(taskID);
     } else if (update.type === "restarting") {
       state.codexRestarting = update.restarting;
@@ -449,6 +479,7 @@ function startConversationStream(taskID) {
         });
         state.activeStreamMessage = {
           role: "codex",
+          createdAt: messageTime,
           text: "",
           rawText: "",
           activity: "思考中",
@@ -474,11 +505,13 @@ function startConversationStream(taskID) {
         lastMessage.rawText = rawText;
         lastMessage.text = visibleText;
         lastMessage.streaming = !update.completed;
+        if (update.createdAt && (update.completed || !lastMessage.createdAt)) lastMessage.createdAt = update.createdAt;
         lastMessage.steps = update.steps || lastMessage.steps || [];
         state.activeStreamMessage = update.completed ? null : lastMessage;
       } else if (visibleText || !update.completed) {
         state.activeStreamMessage = {
           role: "codex",
+          createdAt: messageTime,
           text: visibleText,
           rawText: update.text || "",
           steps: update.steps || [],
@@ -488,7 +521,7 @@ function startConversationStream(taskID) {
       }
     } else if (update.type === "step") {
       if (!state.activeStreamMessage) {
-        state.activeStreamMessage = { role: "codex", text: "", rawText: "", streaming: true, steps: [] };
+        state.activeStreamMessage = { role: "codex", createdAt: messageTime, text: "", rawText: "", streaming: true, steps: [] };
         state.conversation.push(state.activeStreamMessage);
       }
       const steps = state.activeStreamMessage.steps ||= [];
@@ -503,6 +536,7 @@ function startConversationStream(taskID) {
       if (!state.activeStreamMessage) {
         state.activeStreamMessage = {
           role: "codex",
+          createdAt: messageTime,
           text: "",
           rawText: "",
           streaming: true,
@@ -519,11 +553,12 @@ function startConversationStream(taskID) {
       state.pendingUserInput = null;
       state.answeringUserInput = false;
       if (!state.activeStreamMessage && visibleStreamText(update.text || "")) {
-        state.activeStreamMessage = { role: "codex" };
+        state.activeStreamMessage = { role: "codex", createdAt: messageTime };
         state.conversation.push(state.activeStreamMessage);
       }
       if (state.activeStreamMessage) {
         collapseExecutionDetails(state.activeStreamMessage);
+        state.activeStreamMessage.createdAt = messageTime;
         state.activeStreamMessage.streaming = false;
         if (update.text) {
           const rawText = textAfterSteering(update.text, state.activeStreamMessage);
@@ -535,7 +570,7 @@ function startConversationStream(taskID) {
       }
       state.activeStreamMessage = null;
       if (update.status === "interrupted" && !(state.conversation.at(-1)?.role === "codex" && state.conversation.at(-1)?.text === "用户已终止")) {
-        state.conversation.push({ role: "codex", text: "用户已终止" });
+        state.conversation.push({ role: "codex", createdAt: messageTime, text: "用户已终止" });
       }
       renderConversation();
       window.setTimeout(() => refreshSelectedTask(taskID), 300);
@@ -629,7 +664,7 @@ function reconcileSteeringMessages(taskID, conversation) {
   const entries = pendingSteeringMessages(taskID);
   const missing = entries.filter(({ text, occurrence }) => (counts.get(text) || 0) < occurrence);
   if (missing.length !== entries.length) savePendingSteeringMessages(taskID, missing);
-  for (const { text } of missing) conversation.push({ role: "user", text });
+  for (const { text, createdAt } of missing) conversation.push({ role: "user", text, createdAt });
 }
 
 function textAfterSteering(text, message) {
@@ -641,6 +676,7 @@ function textAfterSteering(text, message) {
 function appendUserMessage(text, imagePreviews = []) {
   const message = {
     role: "user",
+    createdAt: new Date().toISOString(),
     text,
     imagePreviews,
   };
@@ -2316,9 +2352,7 @@ function renderWorkspace({ entering = false } = {}) {
   bindRequestClick(sendButton, () => isCodexActive() ? stopCodex() : sendMessage(), `${task.id}:send-message`);
   $("#toggleAttachmentMenu")?.addEventListener("click", () => { state.attachmentMenuOpen = !state.attachmentMenuOpen; renderWorkspace(); });
   $("#chooseImage")?.addEventListener("click", () => $("#fileInput")?.click());
-  $("#fileInput")?.addEventListener("change", async (event) => {
-    const files = [...event.target.files];
-    event.target.value = "";
+  const addMessageImages = async (files) => {
     if (!files.length) return;
     if (state.attachments.length + files.length > 4) {
       alert("每条消息最多添加 4 张图片");
@@ -2345,8 +2379,20 @@ function renderWorkspace({ entering = false } = {}) {
       renderWorkspace();
       $("#messageInput")?.focus();
     } catch {
-      alert("无法读取所选图片");
+      alert("无法读取图片");
     }
+  };
+  $("#fileInput")?.addEventListener("change", (event) => {
+    const files = [...event.target.files];
+    event.target.value = "";
+    void addMessageImages(files);
+  });
+  messageInput.addEventListener("paste", (event) => {
+    const clipboard = event.clipboardData;
+    const images = [...(clipboard?.files || [])].filter((file) => file.type.startsWith("image/"));
+    if (!images.length) return;
+    if (!clipboard.getData("text/plain")) event.preventDefault();
+    void addMessageImages(images);
   });
   $("#workspace").querySelectorAll("[data-remove-attachment]").forEach((button) => button.addEventListener("click", () => { state.attachments.splice(Number(button.dataset.removeAttachment), 1); renderWorkspace(); }));
   $("#toggleModelMenu")?.addEventListener("click", () => setModelMenuOpen(!state.modelMenuOpen));
@@ -2516,7 +2562,7 @@ async function sendMessage({ revision = false } = {}) {
     const pending = pendingSteeringMessages(taskID);
     const count = state.conversation.filter((item) => item.role === "user" && conversationText(item) === message).length;
     const highestPending = Math.max(0, ...pending.filter((item) => item.text === message).map((item) => item.occurrence));
-    pendingSteering = { text: message, occurrence: Math.max(count, highestPending) + 1 };
+    pendingSteering = { text: message, createdAt: new Date().toISOString(), occurrence: Math.max(count, highestPending) + 1 };
     savePendingSteeringMessages(taskID, [...pending, pendingSteering]);
   }
   const previousReply = wasActive && !approvalID ? state.activeStreamMessage : null;
@@ -2535,7 +2581,7 @@ async function sendMessage({ revision = false } = {}) {
   if (wasActive && !approvalID) {
     const previousText = previousReply?.rawText || previousReply?.text || "";
     const priorTurnText = [previousReply?.priorTurnText, previousText].filter(Boolean).join("\n\n");
-    continuedReply = { role: "codex", text: "", rawText: "", streaming: true, priorTurnText };
+    continuedReply = { role: "codex", createdAt: new Date().toISOString(), text: "", rawText: "", streaming: true, priorTurnText };
     state.activeStreamMessage = continuedReply;
     state.conversation.push(continuedReply);
     renderConversation(true);
@@ -2898,6 +2944,7 @@ $("#createForm").addEventListener("submit", (event) => {
       state.conversation = [{
         role: "user",
         text: initialTaskMessage(data),
+        createdAt: task.createdAt,
       }];
       state.conversationError = "";
       showTaskWorkspace();

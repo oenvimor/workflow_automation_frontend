@@ -166,6 +166,16 @@ button.primary[data-request-pending]::after, #sendMessage[data-request-pending]:
 .user-input-actions .button { min-height: 32px; }
 .user-input-error { color: #b42318; font-size: 10px; }
 .conversation-notice { flex-shrink: 0; align-self: center; padding: 4px 10px; color: #89909e; font-size: 11px; }
+.conversation-entry { flex: none; min-width: 0; max-width: 92%; }
+.conversation-entry.user { align-self: flex-end; }
+.conversation-entry > .conversation-message { max-width: none; }
+.conversation-meta { display: flex; align-items: center; gap: 5px; min-height: 22px; padding: 2px 4px 0; color: #717785; font-size: 10px; }
+.conversation-entry.user > .conversation-meta { justify-content: flex-end; }
+.copy-message { display: inline-grid; place-items: center; position: relative; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: inherit; cursor: pointer; opacity: 0; }
+.conversation-entry:hover .copy-message, .conversation-entry:focus-within .copy-message { opacity: 1; }
+.copy-message:hover { background: #eff0f5; }
+.copy-message[data-feedback]::after { content: attr(data-feedback); position: absolute; bottom: 100%; right: 0; padding: 3px 6px; border-radius: 4px; background: #30343f; color: #fff; font-size: 10px; white-space: nowrap; pointer-events: none; }
+@media (hover: none) { .copy-message { opacity: 1; } }
 .conversation-message, .plan-review-card { max-width: 92%; }
 .conversation-message { border: 1px solid var(--line); border-radius: 9px; padding: 10px 12px; background: #fafbfc; }
 .conversation-message.user { align-self: flex-end; border-color: #e0ddff; background: #f2f0ff; }
