@@ -2105,9 +2105,9 @@ function renderWorkspace({ entering = false } = {}) {
   const centerWasAtBottom = sameWorkspace && previousCenter.scrollHeight > previousCenter.clientHeight &&
     previousCenter.scrollHeight - previousCenter.clientHeight - centerScrollTop < 16;
   const enteringDevelopment = task.phase === "development" && previousCenter?.dataset.phase !== "development";
-  const conversationOpen = enteringDevelopment ? true : inRelease && (!sameWorkspace || previousCenter?.dataset.phase !== "release")
-    ? false
-    : !sameWorkspace || !previousCenter.querySelector(".conversation-panel")?.classList.contains("is-collapsed");
+  const enteringRelease = inRelease && previousCenter?.dataset.phase !== "release";
+  const conversationOpen = enteringDevelopment || enteringRelease || !sameWorkspace ||
+    !previousCenter.querySelector(".conversation-panel")?.classList.contains("is-collapsed");
   const previousResults = $(".task-results");
   const previousReleasePanel = sameWorkspace ? previousCenter.querySelector(".release-panel") : null;
   const releaseOpen = previousReleasePanel?.open ?? true;
@@ -2149,6 +2149,12 @@ function renderWorkspace({ entering = false } = {}) {
     ? '<div class="archive-notice">任务已归档。Codex 会话没有停止；恢复任务后可以继续操作。</div>' : "";
   const releaseChatAvailable = canDiscussRelease(task);
   const completedChat = releaseChatAvailable && task.phase === "done";
+  const messagePlaceholder = isArchived(task) ? "请先恢复任务再继续会话"
+    : completedChat ? "向 Codex 提问，或说明需要修复的问题…"
+    : releaseChatAvailable ? "向 Codex 询问当前发布情况…"
+    : task.phase === "release" ? "当前发布步骤正在处理，暂停或完成后可以发送消息"
+    : task.phase === "development" ? "Codex 执行中，可发送补充要求或引导…"
+    : "继续向 Codex 提交任务指令…";
   const accessControl = '<span class="composer-option" title="仅在收到明确写入指令或接口验收要求时执行写操作">完全访问</span>';
   const canConfigureCodex = releaseChatAvailable || (!isArchived(task) &&
     task.status !== "ready" && ["plan", "development", "dev_review", "risk_review"].includes(displayPhase(task.phase)) &&
@@ -2213,14 +2219,13 @@ function renderWorkspace({ entering = false } = {}) {
       <section class="workspace-panel conversation-panel ${conversationOpen ? "" : "is-collapsed"}"><button type="button" class="panel-title conversation-toggle" aria-controls="conversationBody" aria-expanded="${conversationOpen}">Codex 会话</button><div id="conversationUsageNotice" class="conversation-usage-notice" role="status" hidden>${usageLimitMessage}</div><div class="panel-body conversation-list" id="conversationBody">
         ${state.conversationError ? `<div class="form-error">无法从 Codex 读取会话：${escapeHTML(state.conversationError)}</div>` : '<div class="task-sub">会话中暂无消息</div>'}
       </div></section>
-      <div class="composer"><div class="attachment-list">${state.attachments.map((image, index) => `<span class="attachment-chip"><img src="${image.dataURL}" alt="${escapeHTML(image.name)}"><button type="button" data-remove-attachment="${index}" aria-label="移除图片">×</button></span>`).join("")}</div><textarea id="messageInput" required placeholder="${isArchived(task) ? "请先恢复任务再继续会话" : completedChat ? "向 Codex 提问，或说明需要修复的问题…" : releaseChatAvailable ? "向 Codex 询问当前发布情况…" : task.phase === "development" ? "Codex 执行中，可发送补充要求或引导…" : "继续向 Codex 提交任务指令…"}" ${gated ? "disabled" : ""}>${escapeHTML(state.draft)}</textarea>
+      <div class="composer"><div class="attachment-list">${state.attachments.map((image, index) => `<span class="attachment-chip"><img src="${image.dataURL}" alt="${escapeHTML(image.name)}"><button type="button" data-remove-attachment="${index}" aria-label="移除图片">×</button></span>`).join("")}</div><textarea id="messageInput" required placeholder="${messagePlaceholder}" ${gated ? "disabled" : ""}>${escapeHTML(state.draft)}</textarea>
       <div class="composer-settings"><div class="composer-add-wrap"><button type="button" class="composer-plus" id="toggleAttachmentMenu" aria-label="更多选项" ${gated ? "disabled" : ""}>＋</button>${state.attachmentMenuOpen ? '<div class="attachment-menu"><button type="button" id="chooseImage">选择图片</button></div>' : ""}</div><input id="fileInput" type="file" accept="${messageImageTypes.join(",")}" multiple hidden>${accessControl}${modeControl}<span class="composer-separator"></span>${modelPicker}<button type="button" id="toggleSpeed" class="speed-button ${fastActive ? "active" : ""}" aria-pressed="${fastActive}" title="${fastTier ? `${fastModeDescription(fastTier)}下一轮生效。` : "当前模型不支持快速模式"}" ${!canConfigureCodex || state.codexModelsLoading || !fastTier ? "disabled" : ""}><span aria-hidden="true">${fastActive ? "⚡" : "◷"}</span><span>${fastActive ? "快速" : "普通"}</span></button><button class="button primary" id="sendMessage" aria-label="发送消息" ${gated ? "disabled" : ""}>↑</button></div></div>
     </div><aside class="workspace-details" id="workspaceDetails"><section class="workspace-panel event-side-card"><div class="panel-title event-panel-title"><span>运行事件</span><time></time></div><div class="panel-body timeline event-scrollbox"></div></section></aside></div>`;
 
   renderConversationUsageNotice();
   const workspace = $("#workspace");
   workspace.dataset.phase = workspacePhase;
-  workspace.dataset.releaseChat = String(releaseChatAvailable);
   const composer = workspace.querySelector(".composer");
   const resizeHandle = document.createElement("div");
   resizeHandle.className = "composer-resize-handle";
@@ -2281,7 +2286,7 @@ function renderWorkspace({ entering = false } = {}) {
     });
   });
   syncReleaseCardHeights(center.querySelector(".release-steps"));
-  if (releaseChatAvailable) {
+  if (inRelease) {
     composer.style.marginInlineEnd = `${center.offsetWidth - center.clientWidth}px`;
   }
   let previousResultsOpen = taskResults?.open;

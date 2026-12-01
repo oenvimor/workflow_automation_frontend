@@ -422,7 +422,6 @@ body.workspace-active { height: 100dvh; overflow: hidden; }
 .workspace-center { grid-column: 1; grid-row: 2; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .workspace-center > #approvalSlot { flex: none; }
 .workspace-center:has(> .release-panel) { overflow-y: auto; scrollbar-gutter: stable; }
-.workspace-active #workspace[data-phase="release"]:not([data-release-chat="true"]) > .composer { display: none; }
 .release-panel { flex: none; }
 .workspace-center:has(> .release-panel) > .conversation-panel:not(.is-collapsed) { flex: 0 0 100%; }
 .workspace-center:has(> .release-panel) > .conversation-panel > .conversation-list { overscroll-behavior-y: auto; }
