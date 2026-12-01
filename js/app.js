@@ -1,11 +1,28 @@
 import { createGitExplorer } from "./git.js";
 import { runButtonRequest, trackRequestButton } from "./request-button.js";
 const $ = (selector) => document.querySelector(selector);
+let darkTheme = localStorage.getItem("workflow.theme") === "dark";
+document.documentElement.dataset.theme = darkTheme ? "dark" : "light";
+function refreshThemeButtons() {
+  document.querySelectorAll("[data-theme-toggle]").forEach((button) => {
+    button.textContent = darkTheme ? "深色模式" : "浅色模式";
+    button.setAttribute("aria-checked", String(darkTheme));
+  });
+}
+document.addEventListener("click", (event) => {
+  if (!event.target.closest("[data-theme-toggle]")) return;
+  darkTheme = !darkTheme;
+  document.documentElement.dataset.theme = darkTheme ? "dark" : "light";
+  localStorage.setItem("workflow.theme", darkTheme ? "dark" : "light");
+  refreshThemeButtons();
+});
+refreshThemeButtons();
+
 const messageImageTypes = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 const state = {
   speedMode: localStorage.getItem("workflow.speedMode") || "default",
   tasks: [], filter: "all", selected: null, conversation: [],
-  deploymentDrafts: new Map(),
+  deploymentDrafts: new Map(), sqlMigrationDrafts: new Map(),
   conversationError: "", draft: "", approvalDraft: "", revisionDrafts: new Map(), riskDrafts: new Map(), deploymentRepairDrafts: new Map(),
   codexModels: [], codexDefaultModel: "", codexModelsLoading: false, selectedModel: localStorage.getItem("workflow.codexModel") || "",
   conversationStream: null, activeStreamMessage: null, pendingUserInput: null, answeringUserInput: false, sendingMessage: false, attachments: [], attachmentMenuOpen: false,
@@ -108,6 +125,7 @@ function conversationText(message) {
     const contextMarker = "\nUser request or context:\n";
     const contextIndex = text.indexOf(contextMarker);
     if (contextIndex < 0) return "";
+    if (text.slice(0, contextIndex).includes("\nPhase: sql_migration.")) return "已确认由 Codex 执行测试库 SQL 迁移";
     text = text.slice(contextIndex + contextMarker.length).trim();
 
     const internalPrompts = [
@@ -155,21 +173,6 @@ function visibleStreamText(text) {
   }).join("\n").trimEnd();
 }
 
-const executionDetailsState = new Map();
-document.addEventListener("toggle", (event) => {
-  const element = event.target;
-  if (!(element instanceof HTMLDetailsElement) || !element.dataset.executionKey || !element.isConnected) return;
-  executionDetailsState.set(element.dataset.executionKey, element.open);
-}, true);
-
-function collapseExecutionDetails(message) {
-  const steps = message?.steps;
-  if (!steps?.length) return;
-  const taskID = state.selected?.id;
-  executionDetailsState.set(`group:${taskID}:${steps[0].id}`, false);
-  for (const step of steps) executionDetailsState.delete(`step:${taskID}:${step.id}`);
-}
-
 function fileChangeLabelHTML(label) {
   const fileChangePrefix = "修改文件：";
   if (!label?.startsWith(fileChangePrefix)) return "";
@@ -180,32 +183,48 @@ function fileChangeLabelHTML(label) {
   return `<span class="execution-file-change"><span class="execution-action-label">修改文件</span><span class="execution-file-paths">${paths.map((path) => `<span>${escapeHTML(path)}</span>`).join("")}</span></span>`;
 }
 
-function executionStepLabelHTML(step) {
-  const fileChange = fileChangeLabelHTML(step.label);
-  if (fileChange) return fileChange;
+const expandedExecutionCommands = new Set();
+document.addEventListener("toggle", (event) => {
+  const details = event.target;
+  const key = details.dataset?.executionCommands;
+  if (!key || !details.isConnected) return;
+  if (details.open) expandedExecutionCommands.add(key);
+  else expandedExecutionCommands.delete(key);
+}, true);
 
+function executionStepHTML(step, groupKey, streaming) {
+  const key = `${groupKey}:step:${step.id}`;
+  const running = streaming && step.status === "running";
+  const failed = step.status === "failed";
+  const completed = step.status === "completed" || step.status === "success";
+  const statusClass = running ? "running" : failed ? "failed" : completed ? "completed" : "other";
+  const statusLabel = running ? "正在执行" : failed ? "失败" : completed ? "成功" : "未完成";
+  const icon = failed ? "!" : completed ? "✓" : "·";
   const fields = [
-    ["原始命令", step.command],
+    ["命令", step.command],
     ["调用参数", step.arguments],
     ["输出", step.output],
     ["错误", step.error],
+    ["退出码", step.exitCode == null ? "" : String(step.exitCode)],
   ].filter(([, value]) => value);
-  if (step.exitCode != null) fields.push(["退出码", String(step.exitCode)]);
-  if (!fields.length) return escapeHTML(step.label);
-
-  const key = `step:${state.selected?.id}:${step.id}`;
-  return `<details class="execution-command" data-execution-key="${escapeHTML(key)}" ${executionDetailsState.get(key) ? "open" : ""}><summary>${escapeHTML(step.label)}</summary>${fields.map(([label, value]) => `<div class="execution-field"><span>${label}</span><pre>${escapeHTML(value)}</pre></div>`).join("")}</details>`;
+  const details = fields.length
+    ? fields.map(([label, value]) => `<div class="execution-step-field"><span>${label}</span><pre class="execution-command-card">${escapeHTML(value)}</pre></div>`).join("")
+    : `<div class="execution-step-field">${fileChangeLabelHTML(step.label) || escapeHTML(step.label)}</div>`;
+  return `<details class="execution-command-step" data-execution-commands="${escapeHTML(key)}" ${expandedExecutionCommands.has(key) ? "open" : ""}>
+    <summary><span class="execution-step-icon ${statusClass}" role="img" aria-label="${statusLabel}">${icon}</span><span>${escapeHTML(step.command || step.label || "执行步骤")}</span></summary>
+    ${details}
+  </details>`;
 }
 
-function executionStepsHTML(message) {
-  if (!message.steps?.length) return "";
-  const renderStep = (step) => `<div class="execution-step"><span class="execution-step-state ${escapeHTML(step.status)}">${step.status === "running" && message.streaming ? "◌" : step.status === "failed" ? "!" : step.status === "running" ? "·" : "✓"}</span>${executionStepLabelHTML(step)}</div>`;
-  const key = `group:${state.selected?.id}:${message.steps[0].id}`;
-  const expanded = executionDetailsState.get(key) === true;
-  const latestCommand = message.streaming ? message.steps.findLast((step) => step.status === "running" && step.command)?.command : "";
-  const command = latestCommand ? escapeHTML(latestCommand) : "";
-  const preview = command ? `<div class="execution-step-preview" title="${command}">执行命令：${command}</div>` : "";
-  return `<details class="execution-steps" data-execution-key="${escapeHTML(key)}" ${expanded ? "open" : ""}><summary>${message.streaming ? "正在执行" : "执行步骤"} · ${message.steps.length} 项</summary><div class="execution-step-list">${message.steps.map(renderStep).join("")}</div></details>${preview}`;
+function executionCommandsHTML(message) {
+  const steps = message.steps || [];
+  if (!steps.length) return "";
+  const key = `${state.selected?.id}:${steps[0].id}`;
+  const stepItems = steps.map((step) => executionStepHTML(step, key, message.streaming)).join("");
+  if (message.streaming) return stepItems;
+  return `<details class="execution-commands" data-execution-commands="${escapeHTML(key)}" ${expandedExecutionCommands.has(key) ? "open" : ""}>
+    <summary>执行步骤 · ${steps.length} 项</summary>${stepItems}
+  </details>`;
 }
 
 const conflictConfirmationText = "已确认解决合并冲突";
@@ -218,6 +237,49 @@ function isConflictResolutionMessage(message) {
       text.split("\nUser request or context:\n", 1)[0].includes("\nPhase: release_conflict."));
 }
 
+function imagePreviewButton(image, lazy = false) {
+  return `<button type="button" class="image-preview-button" data-image-preview aria-label="放大图片">
+    <img src="${escapeHTML(image.dataURL)}" alt="${escapeHTML(image.name)}"${lazy ? ' loading="lazy"' : ""}>
+  </button>`;
+}
+
+function attachmentChip(image, index) {
+  return `<span class="attachment-chip"><button type="button" class="attachment-remove" data-remove-attachment="${index}" aria-label="移除图片" title="移除图片">×</button>${imagePreviewButton(image)}</span>`;
+}
+
+async function readAttachmentImages(files, existingCount) {
+  if (!files.length) return [];
+  if (existingCount() + files.length > 4) {
+    alert("每条消息最多添加 4 张图片");
+    return [];
+  }
+  if (files.some((file) => !messageImageTypes.includes(file.type) || file.size > 5 * 1024 * 1024)) {
+    alert("请选择不超过 5 MB 的 PNG、JPEG、GIF 或 WebP 图片");
+    return [];
+  }
+  try {
+    const images = await Promise.all(files.map((file) => new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve({ name: file.name, dataURL: reader.result });
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    })));
+    if (existingCount() + images.length <= 4) return images;
+    alert("每条消息最多添加 4 张图片");
+  } catch {
+    alert("无法读取图片");
+  }
+  return [];
+}
+
+function pasteAttachmentImages(event, addImages) {
+  const clipboard = event.clipboardData;
+  const images = [...(clipboard?.files || [])].filter((file) => file.type.startsWith("image/"));
+  if (!images.length) return;
+  if (!clipboard.getData("text/plain")) event.preventDefault();
+  void addImages(images);
+}
+
 function conversationImagesHTML(message) {
   const images = message.imagePreviews?.length
     ? message.imagePreviews
@@ -226,8 +288,7 @@ function conversationImagesHTML(message) {
       dataURL: `/api/tasks/${encodeURIComponent(state.selected.id)}/conversation/images/${encodeURIComponent(name)}`,
     }));
   if (!images.length) return "";
-  return `<div class="conversation-images">${images.map((image) =>
-    `<img src="${escapeHTML(image.dataURL)}" alt="${escapeHTML(image.name)}" loading="lazy">`).join("")}</div>`;
+  return `<div class="conversation-images">${images.map((image) => imagePreviewButton(image, true)).join("")}</div>`;
 }
 
 const messageTimeFormat = new Intl.DateTimeFormat("zh-CN", {
@@ -258,12 +319,24 @@ function conversationHTML() {
     }
     if (!conflictResolution || message.role !== "codex") messages.push({ message, text: conversationText(message) });
   }
-  return messages
+  const liveActivity = messages.filter(({ message }) => message.streaming).map(({ message }) => {
+    const runningCommand = message.steps?.some((step) => step.command && step.status === "running");
+    const activity = runningCommand ? "正在执行命令" : message.activity || "思考中";
+    return `<div class="conversation-activity">
+      <div class="codex-activity" role="status"><span class="activity-orb"></span><span class="activity-label">${fileChangeLabelHTML(activity) || escapeHTML(activity)}</span><span class="activity-dots"><i></i><i></i><i></i></span></div>
+      ${executionCommandsHTML(message)}
+    </div>`;
+  }).join("");
+  const replies = messages
     .filter(({ message, text }) => message.role !== "system" || text !== "工作台自动续跑开发")
-    .filter(({ message, text }) => text || message.streaming || message.steps?.length || message.images?.length || message.imagePreviews?.length)
-    .map(({ message, text }) => message.role === "system" ? `<div class="conversation-notice" role="status">${escapeHTML(text)}</div>` : `<div class="conversation-entry ${message.role === "user" ? "user" : "codex"}"><div class="conversation-message ${message.role === "user" ? "user" : "codex"}${message.streaming ? " streaming" : ""}">
-    ${message.role === "user" ? "" : `<div class="conversation-role">Codex</div>`}${executionStepsHTML(message)}${text ? `<div class="conversation-text">${renderMarkdown(text)}</div>` : ""}${conversationImagesHTML(message)}${message.streaming ? `<div class="codex-activity"><span class="activity-orb"></span><span class="activity-label">${fileChangeLabelHTML(message.activity) || escapeHTML(message.activity || "思考中")}</span><span class="activity-dots"><i></i><i></i><i></i></span></div>` : ""}
-  </div>${conversationFooterHTML(message, text)}</div>`).join("") + userInputHTML();
+    .filter(({ message, text }) => text || message.images?.length || message.imagePreviews?.length || (!message.streaming && message.steps?.length))
+    .map(({ message, text }) => message.role === "system" ? `<div class="conversation-notice" role="status">${escapeHTML(text)}</div>` : `<div class="conversation-entry ${message.role === "user" ? "user" : "codex"}">
+    ${!message.streaming ? executionCommandsHTML(message) : ""}
+    <div class="conversation-message ${message.role === "user" ? "user" : "codex"}">
+      ${text ? `<div class="conversation-text">${renderMarkdown(text)}</div>` : ""}${conversationImagesHTML(message)}
+    </div>${conversationFooterHTML(message, text)}
+  </div>`).join("");
+  return replies + userInputHTML() + liveActivity;
 }
 
 function isQuestionAnswerPrompt(text = "") {
@@ -361,9 +434,9 @@ function renderConversation(forceBottom = false, restoredTop = null) {
     ? `<div class="form-error">无法从 Codex 读取会话：${escapeHTML(state.conversationError)}</div>`
     : conversationHTML() || (state.conversationLoading ? '<div class="task-sub">正在加载会话…</div>' : '<div class="task-sub">会话中暂无消息</div>');
   if (state.codexRestarting) {
-    list.insertAdjacentHTML("beforeend", '<div class="conversation-message codex" role="status"><div class="conversation-role">Codex</div><div class="codex-activity"><span class="activity-orb"></span><span class="activity-label">正在启动 Codex 并恢复历史会话，消息会在连接成功后继续…</span><span class="activity-dots"><i></i><i></i><i></i></span></div></div>');
+    list.insertAdjacentHTML("beforeend", '<div class="conversation-message codex" role="status"><div class="codex-activity"><span class="activity-orb"></span><span class="activity-label">正在启动 Codex 并恢复历史会话，消息会在连接成功后继续…</span><span class="activity-dots"><i></i><i></i><i></i></span></div></div>');
   } else if (state.sendingMessage) {
-    list.insertAdjacentHTML("beforeend", '<div class="conversation-message codex" role="status"><div class="conversation-role">Codex</div><div class="codex-activity"><span class="activity-orb"></span><span class="activity-label">消息已提交，正在连接 Codex 并等待开始处理…</span><span class="activity-dots"><i></i><i></i><i></i></span></div></div>');
+    list.insertAdjacentHTML("beforeend", '<div class="conversation-message codex" role="status"><div class="codex-activity"><span class="activity-orb"></span><span class="activity-label">消息已提交，正在连接 Codex 并等待开始处理…</span><span class="activity-dots"><i></i><i></i><i></i></span></div></div>');
   }
   list.querySelectorAll(".copy-message").forEach((button) => {
     button.addEventListener("click", async () => {
@@ -495,7 +568,6 @@ function startConversationStream(taskID) {
       state.codexRestarting = update.restarting === true;
       state.codexActive = !update.completed;
       if (update.completed) {
-        collapseExecutionDetails(activeMessage);
         state.sendingMessage = false;
         state.conversation.forEach((message) => { message.streaming = false; });
         state.activeStreamMessage = null;
@@ -531,7 +603,7 @@ function startConversationStream(taskID) {
         const index = steps.findIndex((step) => step.id === update.step.id);
         if (index >= 0) steps[index] = update.step;
         else steps.push(update.step);
-        state.activeStreamMessage.activity = update.step.command ? "正在执行命令" : update.step.label;
+        state.activeStreamMessage.activity = update.step.command ? "处理中" : update.step.label;
       }
     } else if (update.type === "delta") {
       state.codexActive = true;
@@ -559,7 +631,6 @@ function startConversationStream(taskID) {
         state.conversation.push(state.activeStreamMessage);
       }
       if (state.activeStreamMessage) {
-        collapseExecutionDetails(state.activeStreamMessage);
         state.activeStreamMessage.createdAt = messageTime;
         state.activeStreamMessage.streaming = false;
         if (update.text) {
@@ -1036,6 +1107,14 @@ async function loadTaskConversation(id, { manual = false } = {}) {
   try {
     const conversation = await readTaskConversation(id);
     if (state.selected?.id !== id) return;
+    if (!conversation.length && state.selected.phase === "plan" && state.selected.result?.initialImageNames?.length) {
+      conversation.push({
+        role: "user",
+        text: initialTaskMessage({ requirement: state.selected.description, implementationApproach: state.selected.implementationApproach }),
+        images: state.selected.result.initialImageNames,
+        createdAt: state.selected.createdAt,
+      });
+    }
     const active = state.activeStreamMessage;
     if (active?.streaming && active.priorTurnText !== undefined) return;
     reconcileSteeringMessages(id, conversation);
@@ -1288,6 +1367,8 @@ function showTaskWorkspace() {
   if (window.innerWidth > 800) setWorkspaceSidebarWidth(rememberedSidebarWidth > 0 ? rememberedSidebarWidth : 280);
   document.body.classList.add("workspace-active");
   $("#listPage").classList.add("hidden");
+  $("#settingsPage").classList.add("hidden");
+  $(".top-actions").classList.remove("hidden");
   $("#workspacePage").classList.remove("hidden");
   $("#pageTitle").textContent = "任务工作区";
 }
@@ -2101,6 +2182,131 @@ function renderRuntimeEvents(events = []) {
   timeline.scrollTop = scrollTop;
 }
 
+function renderDevelopmentSummary(report) {
+  if (!report) return "";
+  const focus = report.reviewFocus || [];
+  const functions = report.newFunctions || [];
+  return `
+    ${report.why ? `<div class="result-plan"><strong>为什么这样改</strong><p>${escapeHTML(report.why)}</p></div>` : ""}
+    ${focus.length ? `<div><strong>建议重点查看</strong><ul>${focus.map(({ file, summary }) =>
+      `<li><code>${escapeHTML(file)}</code> · ${escapeHTML(summary)}</li>`).join("")}</ul></div>` : ""}
+    ${functions.length ? `<div><strong>新增函数</strong><ul>${functions.map(({ name, file, purpose }) =>
+      `<li><code>${escapeHTML(name)}</code> · <code>${escapeHTML(file)}</code><br>${escapeHTML(purpose)}</li>`).join("")}</ul></div>` : ""}
+  `;
+}
+
+function setupSQLMigrationDialog(task, wasOpen) {
+  const popup = $("#sqlMigrationDialog");
+  if (!popup) return;
+  const trigger = $("#openSQLMigration");
+  const input = $("#sqlMigrationChanges");
+  const changesButton = $("#confirmSQLChanges");
+  const migrateButton = $("#confirmSQLMigration");
+  const feedback = $("#sqlMigrationFeedback");
+  const files = $("#sqlMigrationFiles");
+  let preview;
+  let previewRequest = 0;
+  let busy = false;
+  const updateButtons = () => {
+    changesButton.disabled = busy || !input.value.trim();
+    migrateButton.disabled = busy || !preview?.digest;
+  };
+  const position = () => {
+    const anchor = trigger.getBoundingClientRect();
+    const panel = trigger.closest(".conversation-panel").getBoundingClientRect();
+    popup.style.left = `${Math.max(8, Math.min(anchor.left, window.innerWidth - popup.offsetWidth - 8))}px`;
+    const top = Math.max(panel.top + 8, anchor.top - popup.offsetHeight - 8);
+    popup.style.top = `${Math.max(8, Math.min(top, window.innerHeight - popup.offsetHeight - 8))}px`;
+  };
+  const observer = new ResizeObserver(position);
+  const close = () => {
+    popup.hidePopover();
+    trigger.focus({ preventScroll: true });
+  };
+  const show = async (restore = false) => {
+    if (popup.matches(":popover-open")) return;
+    popup.showPopover();
+    trigger.setAttribute("aria-expanded", "true");
+    if (!restore) $("#closeSQLMigration").focus({ preventScroll: true });
+    observer.observe(popup);
+    position();
+    const request = ++previewRequest;
+    preview = null;
+    updateButtons();
+    files.replaceChildren();
+    feedback.textContent = "正在读取 SQL 文件…";
+    try {
+      const result = await api(`/api/tasks/${encodeURIComponent(task.id)}/sql-migration`);
+      if (request !== previewRequest || !popup.matches(":popover-open")) return;
+      preview = result;
+      files.innerHTML = preview.files.map(({ path, content }) => `<section><h3>${escapeHTML(path)}</h3><pre><code>${escapeHTML(content)}</code></pre></section>`).join("");
+      feedback.textContent = "";
+    } catch (error) {
+      if (request === previewRequest) feedback.textContent = error.message;
+    } finally {
+      if (request === previewRequest) updateButtons();
+    }
+  };
+  popup.addEventListener("toggle", (event) => {
+    if (event.newState !== "closed") return;
+    observer.disconnect();
+    trigger.setAttribute("aria-expanded", "false");
+  });
+  popup.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !$(".speed-confirm")) close();
+  });
+  trigger.addEventListener("click", () => {
+    if (popup.matches(":popover-open")) close();
+    else void show();
+  });
+  $("#closeSQLMigration").addEventListener("click", close);
+  input.value = state.sqlMigrationDrafts.get(task.id) || "";
+  input.addEventListener("input", () => {
+    state.sqlMigrationDrafts.set(task.id, input.value);
+    updateButtons();
+  });
+  updateButtons();
+
+  const submit = async (path, body, message) => {
+    if (state.submittingApproval === task.id) return;
+    state.submittingApproval = task.id;
+    busy = true;
+    updateButtons();
+    feedback.textContent = message;
+    try {
+      await api(`/api/tasks/${encodeURIComponent(task.id)}/${path}`, { method: "POST", body: JSON.stringify(body) });
+      state.sqlMigrationDrafts.delete(task.id);
+      if (popup.isConnected && popup.matches(":popover-open")) close();
+      await refreshSelectedTask(task.id);
+    } catch (error) {
+      feedback.textContent = error.message;
+    } finally {
+      if (state.submittingApproval === task.id) state.submittingApproval = null;
+      busy = false;
+      updateButtons();
+    }
+  };
+
+  changesButton.addEventListener("click", () => {
+    const changes = input.value.trim();
+    if (!changes) return;
+    void submit("messages", {
+      mode: "default",
+      message: `请只修改本次 SQL 迁移文件并更新迁移说明。修改要求：
+${changes}`,
+      ...turnPreferences(),
+    }, "正在提交 SQL 修改意见…");
+  });
+  migrateButton.addEventListener("click", async () => {
+    const digest = preview?.digest;
+    if (!digest || busy) return;
+    const confirmed = await confirmNearButton("#confirmSQLMigration", "执行测试库 SQL 迁移？", "确认后由 Codex 通过 talkin_mysql MCP 在测试库执行并回读验证。", "执行迁移");
+    if (!confirmed || !popup.isConnected || !popup.matches(":popover-open") || preview?.digest !== digest) return;
+    await submit("approvals", { action: "confirm_sql_migration", sqlMigrationDigest: digest, ...turnPreferences() }, "正在执行测试库 SQL 迁移…");
+  });
+  if (wasOpen) void show(true);
+}
+
 function renderWorkspace({ entering = false } = {}) {
   const task = state.selected;
   if (!task) return;
@@ -2115,14 +2321,15 @@ function renderWorkspace({ entering = false } = {}) {
     : '<span class="codex-mode-badge default"><span class="mode-indicator"></span>Codex · 默认</span>';
   const previousCenter = $(".workspace-center");
   const deploymentDialogWasOpen = $("#deploymentParametersDialog")?.open;
+  const migrationDialogWasOpen = !entering && previousCenter?.dataset.taskId === task.id && $("#sqlMigrationDialog")?.matches(":popover-open");
   const sameWorkspace = !entering && previousCenter?.dataset.taskId === task.id;
   const centerScrollTop = sameWorkspace ? previousCenter.scrollTop : 0;
   const centerWasAtBottom = sameWorkspace && previousCenter.scrollHeight > previousCenter.clientHeight &&
     previousCenter.scrollHeight - previousCenter.clientHeight - centerScrollTop < 16;
   const enteringDevelopment = task.phase === "development" && previousCenter?.dataset.phase !== "development";
-  const enteringRelease = inRelease && previousCenter?.dataset.phase !== "release";
-  const conversationOpen = enteringDevelopment || enteringRelease || !sameWorkspace ||
-    !previousCenter.querySelector(".conversation-panel")?.classList.contains("is-collapsed");
+  const enteringRelease = inRelease && (!sameWorkspace || previousCenter.dataset.phase !== "release");
+  const conversationOpen = !enteringRelease && (enteringDevelopment || !sameWorkspace ||
+    !previousCenter.querySelector(".conversation-panel")?.classList.contains("is-collapsed"));
   const previousResults = $(".task-results");
   const previousReleasePanel = sameWorkspace ? previousCenter.querySelector(".release-panel") : null;
   const releaseOpen = previousReleasePanel?.open ?? true;
@@ -2164,14 +2371,14 @@ function renderWorkspace({ entering = false } = {}) {
     ? '<div class="archive-notice">任务已归档。Codex 会话没有停止；恢复任务后可以继续操作。</div>' : "";
   const releaseChatAvailable = canDiscussRelease(task);
   const completedChat = releaseChatAvailable && task.phase === "done";
-  const messagePlaceholder = isArchived(task) ? "请先恢复任务再继续会话"
+  const messagePlaceholder = task.result?.sqlMigrationInProgress ? "Codex 正在执行测试库 SQL 迁移…" : isArchived(task) ? "请先恢复任务再继续会话"
     : completedChat ? "向 Codex 提问，或说明需要修复的问题…"
     : releaseChatAvailable ? "向 Codex 询问当前发布情况…"
     : task.phase === "release" ? "当前发布步骤正在处理，暂停或完成后可以发送消息"
     : task.phase === "development" ? "Codex 执行中，可发送补充要求或引导…"
     : "继续向 Codex 提交任务指令…";
   const accessControl = '<span class="composer-option" title="仅在收到明确写入指令或接口验收要求时执行写操作">完全访问</span>';
-  const canConfigureCodex = releaseChatAvailable || (!isArchived(task) &&
+  const canConfigureCodex = releaseChatAvailable || (!isArchived(task) && !task.result?.sqlMigrationInProgress &&
     task.status !== "ready" && ["plan", "development", "dev_review", "risk_review"].includes(displayPhase(task.phase)) &&
     !["persistence_error", "release_failed"].includes(task.status) &&
     (task.status !== "needs_review" || task.phase === "development"));
@@ -2189,10 +2396,30 @@ function renderWorkspace({ entering = false } = {}) {
   const riskSubmit = riskSubmitState(pendingRisks, riskDrafts);
   const riskControlsDisabled = task.status === "running" || task.codexActive || isCodexActive() || state.submittingApproval === task.id;
   const developmentReport = task.result?.developmentReport;
+  const sqlMigration = task.result?.sqlMigration;
+  const canReviewSQL = sqlMigration?.required && !task.result?.sqlMigrationApplied &&
+    (task.phase === "risk_review" || (task.phase === "dev_review" && task.result?.sqlMigrationPendingAcceptance)) &&
+    task.status === "waiting_user" && !isArchived(task) && !phaseBusy;
+  const sqlDialog = canReviewSQL ? `<div class="conversation-sql-actions">
+    <button type="button" class="button" id="openSQLMigration" aria-controls="sqlMigrationDialog" aria-expanded="false">SQL 迁移</button>
+    <div id="sqlMigrationDialog" class="sql-migration-popover" popover="manual" role="dialog" aria-labelledby="sqlMigrationTitle">
+      <header><h2 id="sqlMigrationTitle">测试库 SQL 迁移</h2><button type="button" class="icon-button" id="closeSQLMigration" aria-label="关闭 SQL 预览">×</button></header>
+      ${sqlMigration.summary ? `<p>${escapeHTML(sqlMigration.summary)}</p>` : ""}
+      <div id="sqlMigrationFiles" class="sql-migration-files"></div>
+      <label for="sqlMigrationChanges">修改意见<textarea id="sqlMigrationChanges" rows="3" placeholder="填写需要调整的内容"></textarea></label>
+      <div id="sqlMigrationFeedback" role="status"></div>
+      <div class="modal-actions">
+        <button type="button" class="button" id="confirmSQLChanges" disabled>确认修改</button>
+        <button type="button" class="button primary" id="confirmSQLMigration" disabled>确认迁移</button>
+      </div>
+    </div>
+  </div>` : "";
+
   const currentPlan = task.result?.approvedPlan || task.result?.summary;
   const result = inRelease ? renderReleasePanel(task, releaseOpen, releaseDetailsOpen) : `<details class="workspace-panel task-results" data-phase="${escapeHTML(task.phase)}"><summary class="panel-title">${inRiskReview ? "CR结果与审核" : "任务结果与审核"}</summary><div class="panel-body result-summary">
     ${!inRiskReview && task.result?.developmentSummary ? `<p><strong>开发总结：</strong>${escapeHTML(task.result.developmentSummary)}</p>` : ""}
     ${!inRiskReview && developmentReport?.implementation ? `<div class="result-plan"><strong>当前实现</strong><div class="conversation-text">${renderMarkdown(developmentReport.implementation, { hideResultHeadings: true })}</div></div>` : ""}
+    ${!inRiskReview ? renderDevelopmentSummary(developmentReport) : ""}
     ${!inRiskReview && developmentReport?.checks?.length ? `<div><strong>本轮验证</strong><ul>${developmentReport.checks.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul></div>` : ""}
     ${!inRiskReview && developmentReport?.limitations?.length ? `<div><strong>已知限制</strong><ul>${developmentReport.limitations.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul></div>` : ""}
     ${inRiskReview && task.result?.reviewSummary ? `<div class="result-plan"><strong>Code Review 报告</strong><div class="conversation-text">${renderMarkdown(task.result.reviewSummary)}</div></div>` : ""}
@@ -2216,7 +2443,7 @@ function renderWorkspace({ entering = false } = {}) {
         <textarea id="developmentRevisionInput" rows="3" required placeholder="填写本轮需要修改的内容">${escapeHTML(state.revisionDrafts.get(task.id) || "")}</textarea>
       </form>
       <div class="result-action-buttons">
-        <button type="button" class="button primary result-accept" data-approval="accept">${task.result?.deploymentRepairPendingReview ? "验收并开始自动发布" : "验收并启动 Code Review"}</button>
+        <button type="button" class="button primary result-accept" data-approval="accept" ${canReviewSQL ? "disabled" : ""}>${canReviewSQL ? "已验收，等待测试库迁移" : sqlMigration?.required && !task.result?.sqlMigrationApplied ? "验收并确认测试库迁移" : task.result?.deploymentRepairPendingReview ? "验收并开始自动发布" : "验收并启动 Code Review"}</button>
         <button type="submit" id="submitDevelopmentRevision" form="developmentRevisionForm" class="button result-accept">确认修改意见</button>
       </div>
     </div>` : ""}
@@ -2233,8 +2460,8 @@ function renderWorkspace({ entering = false } = {}) {
     <div class="workspace-grid"><div><div id="approvalSlot">${blocker}</div>${resultVisible ? result : ""}
       <section class="workspace-panel conversation-panel ${conversationOpen ? "" : "is-collapsed"}"><button type="button" class="panel-title conversation-toggle" aria-controls="conversationBody" aria-expanded="${conversationOpen}">Codex 会话</button><div id="conversationUsageNotice" class="conversation-usage-notice" role="status" hidden>${usageLimitMessage}</div><div class="panel-body conversation-list" id="conversationBody">
         ${state.conversationError ? `<div class="form-error">无法从 Codex 读取会话：${escapeHTML(state.conversationError)}</div>` : '<div class="task-sub">会话中暂无消息</div>'}
-      </div></section>
-      <div class="composer"><div class="attachment-list">${state.attachments.map((image, index) => `<span class="attachment-chip"><img src="${image.dataURL}" alt="${escapeHTML(image.name)}"><button type="button" data-remove-attachment="${index}" aria-label="移除图片">×</button></span>`).join("")}</div><textarea id="messageInput" required placeholder="${messagePlaceholder}" ${gated ? "disabled" : ""}>${escapeHTML(state.draft)}</textarea>
+      </div>${sqlDialog}</section>
+      <div class="composer"><div class="attachment-list">${state.attachments.map(attachmentChip).join("")}</div><textarea id="messageInput" required placeholder="${messagePlaceholder}" ${gated ? "disabled" : ""}>${escapeHTML(state.draft)}</textarea>
       <div class="composer-settings"><div class="composer-add-wrap"><button type="button" class="composer-plus" id="toggleAttachmentMenu" aria-label="更多选项" ${gated ? "disabled" : ""}>＋</button>${state.attachmentMenuOpen ? '<div class="attachment-menu"><button type="button" id="chooseImage">选择图片</button></div>' : ""}</div><input id="fileInput" type="file" accept="${messageImageTypes.join(",")}" multiple hidden>${accessControl}${modeControl}<span class="composer-separator"></span>${modelPicker}<button type="button" id="toggleSpeed" class="speed-button ${fastActive ? "active" : ""}" aria-pressed="${fastActive}" title="${fastTier ? `${fastModeDescription(fastTier)}下一轮生效。` : "当前模型不支持快速模式"}" ${!canConfigureCodex || state.codexModelsLoading || !fastTier ? "disabled" : ""}><span aria-hidden="true">${fastActive ? "⚡" : "◷"}</span><span>${fastActive ? "快速" : "普通"}</span></button><button class="button primary" id="sendMessage" aria-label="发送消息" ${gated ? "disabled" : ""}>↑</button></div></div>
     </div><aside class="workspace-details" id="workspaceDetails"><section class="workspace-panel event-side-card"><div class="panel-title event-panel-title"><span>运行事件</span><time></time></div><div class="panel-body timeline event-scrollbox"></div></section></aside></div>`;
 
@@ -2350,7 +2577,7 @@ function renderWorkspace({ entering = false } = {}) {
   });
   $("#sendMessage").dataset.gated = String(gated);
   $("#messageInput").dataset.phaseGated = String(gated);
-  renderConversation(entering, conversationTop);
+  renderConversation(entering && conversationOpen, conversationTop);
   if (resultsOpen || (inRelease && previousReleasePanel)) {
     center.scrollTop = centerWasAtBottom ? center.scrollHeight : centerScrollTop;
   }
@@ -2373,47 +2600,19 @@ function renderWorkspace({ entering = false } = {}) {
   $("#toggleAttachmentMenu")?.addEventListener("click", () => { state.attachmentMenuOpen = !state.attachmentMenuOpen; renderWorkspace(); });
   $("#chooseImage")?.addEventListener("click", () => $("#fileInput")?.click());
   const addMessageImages = async (files) => {
-    if (!files.length) return;
-    if (state.attachments.length + files.length > 4) {
-      alert("每条消息最多添加 4 张图片");
-      return;
-    }
-    if (files.some((file) => !messageImageTypes.includes(file.type) || file.size > 5 * 1024 * 1024)) {
-      alert("请选择不超过 5 MB 的 PNG、JPEG、GIF 或 WebP 图片");
-      return;
-    }
-    try {
-      const images = await Promise.all(files.map((file) => new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve({ name: file.name, dataURL: reader.result });
-        reader.onerror = reject;
-        reader.readAsDataURL(file);
-      })));
-      if (state.selected?.id !== task.id) return;
-      if (state.attachments.length + images.length > 4) {
-        alert("每条消息最多添加 4 张图片");
-        return;
-      }
-      state.attachments.push(...images);
-      state.attachmentMenuOpen = false;
-      renderWorkspace();
-      $("#messageInput")?.focus();
-    } catch {
-      alert("无法读取图片");
-    }
+    const added = await readAttachmentImages(files, () => state.attachments.length);
+    if (!added.length || state.selected?.id !== task.id) return;
+    state.attachments.push(...added);
+    state.attachmentMenuOpen = false;
+    renderWorkspace();
+    $("#messageInput")?.focus();
   };
   $("#fileInput")?.addEventListener("change", (event) => {
     const files = [...event.target.files];
     event.target.value = "";
     void addMessageImages(files);
   });
-  messageInput.addEventListener("paste", (event) => {
-    const clipboard = event.clipboardData;
-    const images = [...(clipboard?.files || [])].filter((file) => file.type.startsWith("image/"));
-    if (!images.length) return;
-    if (!clipboard.getData("text/plain")) event.preventDefault();
-    void addMessageImages(images);
-  });
+  messageInput.addEventListener("paste", (event) => pasteAttachmentImages(event, addMessageImages));
   $("#workspace").querySelectorAll("[data-remove-attachment]").forEach((button) => button.addEventListener("click", () => { state.attachments.splice(Number(button.dataset.removeAttachment), 1); renderWorkspace(); }));
   $("#toggleModelMenu")?.addEventListener("click", () => setModelMenuOpen(!state.modelMenuOpen));
   $("#modelPickerMenu")?.querySelectorAll("[data-model]").forEach((button) => {
@@ -2476,6 +2675,7 @@ function renderWorkspace({ entering = false } = {}) {
     event.preventDefault();
     void runButtonRequest(revisionButton, () => sendMessage({ revision: true }));
   });
+  setupSQLMigrationDialog(task, migrationDialogWasOpen);
   const deploymentParametersDialog = $("#deploymentParametersDialog");
   if (deploymentParametersDialog) {
     const open = () => { if (!deploymentParametersDialog.open) deploymentParametersDialog.showModal(); };
@@ -2569,8 +2769,8 @@ async function sendMessage({ revision = false } = {}) {
   if (!input || input.disabled) return;
   const draft = input.value.trim();
   const attachments = revision ? [] : state.attachments;
-  const message = draft || (attachments.length ? "请分析附件图片。" : "");
-  if (!message) {
+  const message = draft;
+  if (!message && !attachments.length) {
     input.setCustomValidity("请输入消息内容后再发送");
     input.reportValidity();
     input.focus();
@@ -2592,7 +2792,7 @@ async function sendMessage({ revision = false } = {}) {
   renderConversationUsageNotice();
   state.sendingMessage = true;
   let pendingSteering = null;
-  if (wasActive && !approvalID) {
+  if (wasActive && !approvalID && message) {
     const pending = pendingSteeringMessages(taskID);
     const count = state.conversation.filter((item) => item.role === "user" && conversationText(item) === message).length;
     const highestPending = Math.max(0, ...pending.filter((item) => item.text === message).map((item) => item.occurrence));
@@ -2601,7 +2801,6 @@ async function sendMessage({ revision = false } = {}) {
   }
   const previousReply = wasActive && !approvalID ? state.activeStreamMessage : null;
   if (previousReply) {
-    collapseExecutionDetails(previousReply);
     previousReply.streaming = false;
   }
   const optimisticMessage = appendUserMessage(message, attachments);
@@ -2778,6 +2977,10 @@ async function sendApproval(action, conflictComment, releaseStepId, expectedPhas
     if (deploymentArgs) state.deploymentDrafts.delete(taskID);
     if (action === "fix_deployment") state.deploymentRepairDrafts.delete(taskID);
     await refreshSelectedTask(taskID);
+    if (action === "accept" && state.selected?.id === taskID && $("#openSQLMigration")) {
+      renderConversation(true);
+      $("#openSQLMigration").scrollIntoView({ block: "nearest" });
+    }
   } catch (error) {
     if (state.selected?.id === taskID) {
       if (["approve", "accept", "retry", "retry_phase", "skip_phase", "start_release_step", "resolve_conflict"].includes(action)) await refreshSelectedTask(taskID);
@@ -2935,6 +3138,16 @@ bindRequestClick(stableReleaseButton, async () => {
 });
 void refreshStableRelease();
 
+function showSettings(open) {
+  $("#listPage").classList.toggle("hidden", open);
+  $("#settingsPage").classList.toggle("hidden", !open);
+  $(".top-actions").classList.toggle("hidden", open);
+  $("#pageTitle").textContent = open ? "设置" : "开发工作流";
+  $(open ? "#closeSettings" : "#openSettings").focus();
+}
+$("#openSettings").addEventListener("click", () => showSettings(true));
+$("#closeSettings").addEventListener("click", () => showSettings(false));
+
 $("#newTask").addEventListener("click", () => $("#createDialog").showModal());
 $("#cancelCreate").addEventListener("click", () => $("#createDialog").close());
 $("#emptyNew").addEventListener("click", () => {
@@ -2969,8 +3182,8 @@ function renderPendingCreation(data, startedAt) {
       <div class="panel-title">Codex 会话</div>
       <div class="panel-body conversation-list">
         ${conversationHTML()}
-        <div class="conversation-message codex" role="status"><div class="conversation-role">Codex</div>
-          <div class="codex-activity"><span class="activity-orb"></span><span>正在创建任务…</span><span class="activity-dots"><i></i><i></i><i></i></span></div>
+        <div class="conversation-message codex" role="status">
+          <div class="codex-activity"><span class="activity-orb"></span><span>正在创建任务</span><span class="activity-dots"><i></i><i></i><i></i></span></div>
         </div>
       </div>
     </section>
@@ -2996,13 +3209,15 @@ $("#createForm").addEventListener("submit", (event) => {
   const button = $("#createSubmit"), errorBox = $("#formError");
   void runButtonRequest(button, async () => {
     errorBox.classList.add("hidden");
+    const images = [...createAttachments];
+    if (images.length) data.images = images.map((image) => image.dataURL);
     const creation = { startedAt: new Date().toISOString() };
     state.pendingCreation = creation;
     $("#createDialog").close();
     stopConversationStream();
     gitExplorer.setTask(null);
     state.selected = null;
-    state.conversation = [{ role: "user", text: initialTaskMessage(data), createdAt: creation.startedAt }];
+    state.conversation = [{ role: "user", text: initialTaskMessage(data), imagePreviews: images, createdAt: creation.startedAt }];
     state.conversationError = "";
     state.sendingMessage = false;
     showTaskWorkspace();
@@ -3014,6 +3229,8 @@ $("#createForm").addEventListener("submit", (event) => {
         return;
       }
       form.reset();
+      createAttachments.length = 0;
+      renderCreateAttachments();
       state.selected = task;
       state.conversation[0].createdAt = task.createdAt;
       state.activeStreamMessage = null;
@@ -3042,7 +3259,25 @@ $("#createForm").addEventListener("submit", (event) => {
   });
 });
 
-$("#createDialog").addEventListener("click", (event) => { if (event.target === $("#createDialog")) $("#createDialog").close(); });
+const createAttachments = [];
+const createAttachmentList = $("#createAttachments");
+function renderCreateAttachments() {
+  createAttachmentList.innerHTML = createAttachments.map(attachmentChip).join("");
+}
+$("#createForm").querySelectorAll("textarea").forEach((field) => {
+  field.addEventListener("paste", (event) => {
+    pasteAttachmentImages(event, async (files) => {
+      createAttachments.push(...await readAttachmentImages(files, () => createAttachments.length));
+      renderCreateAttachments();
+    });
+  });
+});
+createAttachmentList.addEventListener("click", (event) => {
+  const remove = event.target.closest("[data-remove-attachment]");
+  if (!remove) return;
+  createAttachments.splice(Number(remove.dataset.removeAttachment), 1);
+  renderCreateAttachments();
+});
 $("#openUsage").addEventListener("click", openUsageDialog);
 bindRequestClick($("#refreshUsage"), refreshAccountUsage);
 refreshAccountUsage();
@@ -3053,6 +3288,24 @@ window.setInterval(() => {
 }, 60 * 1000);
 $("#closeUsageDialog").addEventListener("click", () => $("#usageDialog").close());
 $("#usageDialog").addEventListener("click", (event) => { if (event.target === $("#usageDialog")) $("#usageDialog").close(); });
+const imagePreviewDialog = $("#imagePreviewDialog");
+const enlargedImage = $("#enlargedImage");
+document.addEventListener("click", (event) => {
+  const preview = event.target.closest("[data-image-preview]");
+  if (!preview) return;
+  const image = preview.querySelector("img");
+  enlargedImage.src = image.currentSrc || image.src;
+  enlargedImage.alt = image.alt;
+  imagePreviewDialog.showModal();
+});
+$("#closeImagePreview").addEventListener("click", () => imagePreviewDialog.close());
+imagePreviewDialog.addEventListener("click", (event) => {
+  if (event.target === imagePreviewDialog) imagePreviewDialog.close();
+});
+imagePreviewDialog.addEventListener("close", () => {
+  enlargedImage.removeAttribute("src");
+  enlargedImage.alt = "";
+});
 const deploymentLogDialog = $("#deploymentLogDialog");
 $("#closeDeploymentLog").addEventListener("click", () => deploymentLogDialog.close());
 deploymentLogDialog.addEventListener("click", (event) => {
