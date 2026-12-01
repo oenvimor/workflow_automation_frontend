@@ -119,6 +119,12 @@ function conversationText(message) {
       "你刚才只返回了工作流标记，没有输出用户可见的方案正文。",
       "请立即开始实现已审核方案。",
       "已审核通过的方案如下，请立即开始实现。",
+      "已审核通过的方案如下，请严格按此实现：",
+      "请审查本任务当前代码差异。",
+      "工作台发布重试指令：",
+      "工作台自动发布指令：",
+      "用户已确认启动开发，请按以下原始需求及已保存的方案开始实现。",
+      "继续处理当前阶段。结合会话中此前的指令和已完成的工作。",
     ];
     if (internalPrompts.some((prefix) => text.startsWith(prefix))) return "";
 
@@ -129,10 +135,6 @@ function conversationText(message) {
       if (text.endsWith(reviewSuffix)) text = text.slice(0, -reviewSuffix.length);
       text = text.trim();
     }
-    if (text.startsWith("已审核通过的方案如下，请严格按此实现：")) return "我已通过开发方案。";
-    if (text.startsWith("请审查本任务当前代码差异。")) return "我已验收开发结果，进入 Code Review。";
-    if (text.startsWith("工作台发布重试指令：")) return "我已发起发布重试。";
-    if (text.startsWith("工作台自动发布指令：")) return "我已确认并发起发布流程。";
     const fixRequest = text.indexOf("整改要求：");
     if (text.startsWith("风险 ") && fixRequest >= 0) text = text.slice(fixRequest + "整改要求：".length).trim();
   }
@@ -2707,39 +2709,6 @@ function showUserInputError(form, message) {
   if (error) error.textContent = message;
 }
 
-function approvalMessage(action, comment) {
-  switch (action) {
-    case "approve":
-      return "我已通过开发方案。";
-    case "request_changes":
-      return comment ? `修改意见：\n${comment}` : "我要求修改开发方案。";
-    case "accept":
-      return state.selected?.result?.deploymentRepairPendingReview
-        ? "我已验收部署修复结果，开始自动发布。" : "我已验收开发结果，进入 Code Review。";
-    case "confirm":
-      return "我已确认风险处理完成，开始发布。";
-    case "retry":
-      return "我已发起发布重试。";
-    case "skip_release_step":
-    case "skip_phase":
-      return `我已跳过「${comment}」。`;
-    case "retry_phase":
-      return `我已请求执行「${comment}」。`;
-    case "start_release_step":
-      return "我已确认执行当前发布步骤。";
-    case "resolve_conflict":
-      return "我已重试自动解决合并冲突。";
-    case "deploy_default":
-      return "我已选择按默认方式构建与部署。";
-    case "deploy_with_args":
-      return "我已选择带启动参数构建与部署。";
-    case "fix_deployment":
-      return "我已确认部署修复意见：" + comment;
-    default:
-      return "我已提交审批操作。";
-  }
-}
-
 async function sendApproval(action, conflictComment, releaseStepId, expectedPhase) {
   const taskID = state.selected.id;
   if (state.submittingApproval === taskID) return;
@@ -2766,7 +2735,6 @@ async function sendApproval(action, conflictComment, releaseStepId, expectedPhas
   }
   const planReply = recoverablePlanReply(state.selected);
   state.submittingApproval = taskID;
-  const optimisticMessage = appendUserMessage(approvalMessage(action, comment));
   try {
     await api(`/api/tasks/${taskID}/approvals`, {
       method: "POST",
@@ -2786,7 +2754,6 @@ async function sendApproval(action, conflictComment, releaseStepId, expectedPhas
     await refreshSelectedTask(taskID);
   } catch (error) {
     if (state.selected?.id === taskID) {
-      removeConversationMessage(optimisticMessage);
       if (["approve", "accept", "retry", "retry_phase", "skip_phase", "start_release_step", "resolve_conflict"].includes(action)) await refreshSelectedTask(taskID);
     }
     alert(error.message);
@@ -2803,18 +2770,9 @@ async function sendRiskDecisions() {
   const drafts = state.riskDrafts.get(task.id);
   if (!riskSubmitState(pendingRisks, drafts).enabled) return;
   const riskDecisions = collectRiskDecisions(pendingRisks, drafts);
-  const risksByID = new Map(pendingRisks.map((risk) => [risk.id, risk]));
-  const fixes = riskDecisions.filter((decision) => decision.action === "fix").map((decision) => {
-    const risk = risksByID.get(decision.riskId);
-    return `风险 ${risk.id}：${risk.title}\n位置：${risk.location}\n影响：${risk.impact}\n整改要求：${decision.comment}`;
-  });
-
+  const action = riskDecisions.some((decision) => decision.action === "fix") ? "submit_risks" : "confirm";
   state.submittingApproval = task.id;
   renderWorkspace();
-  const action = fixes.length ? "submit_risks" : "confirm";
-  const optimisticMessage = appendUserMessage(fixes.length
-    ? `本轮风险整改意见：\n${fixes.join("\n\n")}`
-    : approvalMessage(action));
   try {
     await api(`/api/tasks/${task.id}/approvals`, {
       method: "POST",
@@ -2823,7 +2781,6 @@ async function sendRiskDecisions() {
     state.riskDrafts.delete(task.id);
     await refreshSelectedTask(task.id);
   } catch (error) {
-    if (state.selected?.id === task.id && optimisticMessage) removeConversationMessage(optimisticMessage);
     alert(error.message);
   } finally {
     if (state.submittingApproval === task.id) state.submittingApproval = null;
@@ -2921,6 +2878,7 @@ $("#emptyNew").addEventListener("click", () => {
   $("#createDialog").showModal();
 });
 bindRequestClick($("#backToTasks"), () => {
+  state.pendingCreation = null;
   stopConversationStream();
   setModelMenuOpen(false);
   document.body.classList.remove("workspace-active");
@@ -2936,28 +2894,86 @@ $("#filters").addEventListener("click", (event) => {
   renderRows();
 });
 
+function renderPendingCreation(data, startedAt) {
+  const workspace = $("#workspace");
+  delete workspace.dataset.phase;
+  workspace.innerHTML = `<div class="workspace-header"><div class="workspace-head">
+    <div class="workspace-heading"><h2>正在创建任务</h2><p>${escapeHTML(data.repositoryPath)}</p></div>
+    <button type="button" class="button" id="toggleWorkspaceDetails" aria-expanded="false">运行事件</button>
+  </div></div>
+  <div class="workspace-center">
+    <section class="workspace-panel conversation-panel">
+      <div class="panel-title">Codex 会话</div>
+      <div class="panel-body conversation-list">
+        ${conversationHTML()}
+        <div class="conversation-message codex" role="status"><div class="conversation-role">Codex</div>
+          <div class="codex-activity"><span class="activity-orb"></span><span>正在创建任务…</span><span class="activity-dots"><i></i><i></i><i></i></span></div>
+        </div>
+      </div>
+    </section>
+  </div>
+  <aside class="workspace-details"><section class="workspace-panel event-side-card">
+    <div class="panel-title event-panel-title"><span>运行事件</span><time></time></div>
+    <div class="panel-body timeline event-scrollbox"></div>
+  </section></aside>`;
+  const detailsButton = $("#toggleWorkspaceDetails");
+  detailsButton.addEventListener("click", () => {
+    const expanded = $(".workspace-details").classList.toggle("is-open");
+    detailsButton.setAttribute("aria-expanded", String(expanded));
+    detailsButton.textContent = expanded ? "关闭运行事件" : "运行事件";
+  });
+  renderRuntimeEvents([{ kind: "system", message: "正在创建任务", createdAt: startedAt }]);
+}
+
 $("#createForm").addEventListener("submit", (event) => {
   event.preventDefault();
   const form = event.currentTarget, data = Object.fromEntries(new FormData(form));
   const button = $("#createSubmit"), errorBox = $("#formError");
   void runButtonRequest(button, async () => {
     errorBox.classList.add("hidden");
+    const creation = { startedAt: new Date().toISOString() };
+    state.pendingCreation = creation;
+    $("#createDialog").close();
+    stopConversationStream();
+    gitExplorer.setTask(null);
+    state.selected = null;
+    state.conversation = [{ role: "user", text: initialTaskMessage(data), createdAt: creation.startedAt }];
+    state.conversationError = "";
+    state.sendingMessage = false;
+    showTaskWorkspace();
+    renderPendingCreation(data, creation.startedAt);
     try {
       const task = await api("/api/tasks", { method: "POST", body: JSON.stringify(data) });
-      $("#createDialog").close(); form.reset();
-      stopConversationStream();
+      if (state.pendingCreation !== creation) {
+        void refreshTasks();
+        return;
+      }
+      form.reset();
       state.selected = task;
-      state.conversation = [{
-        role: "user",
-        text: initialTaskMessage(data),
-        createdAt: task.createdAt,
-      }];
-      state.conversationError = "";
-      showTaskWorkspace();
-      renderWorkspace();
+      state.conversation[0].createdAt = task.createdAt;
+      state.activeStreamMessage = null;
+      state.attachments = [];
+      state.draft = "";
+      state.approvalDraft = "";
+      state.codexModelsLoading = !state.codexModels.length;
       startConversationStream(task.id);
-      refreshTasks();
-    } catch (error) { errorBox.textContent = error.message; errorBox.classList.remove("hidden"); }
+      if (task.codexActive) {
+        state.activeStreamMessage = { role: "codex", createdAt: new Date().toISOString(), streaming: true, activity: "思考中" };
+        state.conversation.push(state.activeStreamMessage);
+      }
+      renderWorkspace({ entering: true });
+      void loadTaskConversation(task.id);
+      if (!state.codexModels.length) void loadCodexModels();
+      void refreshTasks();
+    } catch (error) {
+      if (state.pendingCreation !== creation) return;
+      $("#backToTasks").click();
+      errorBox.textContent = error.message;
+      errorBox.classList.remove("hidden");
+      $("#createDialog").showModal();
+    } finally {
+      if (state.pendingCreation === creation) state.pendingCreation = null;
+    }
   });
 });
 
