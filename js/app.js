@@ -1619,8 +1619,10 @@ function riskSubmitState(pendingRisks, drafts) {
 }
 
 function renderDeploymentControls(task) {
+  const suggested = task.result?.deploymentParameterCheck?.args;
+  const stored = task.result?.deploymentArgs;
   const value = state.deploymentDrafts.get(task.id) ??
-    (task.result?.deploymentArgs?.length ? JSON.stringify(task.result.deploymentArgs) : "");
+    (suggested?.length ? JSON.stringify(suggested) : stored?.length ? JSON.stringify(stored) : "");
   return `<div class="release-deployment-options">
     <label for="releaseDeploymentArgs">启动命令或参数</label>
     <textarea id="releaseDeploymentArgs" rows="2" placeholder="一次性命令示例：system-tag-backfill&#10;常规命令参数示例：--port 8080">${escapeHTML(value)}</textarea>
@@ -2031,7 +2033,17 @@ function renderReleasePanel(task, open, releaseDetailsOpen = new Set()) {
       </details>
       ${renderReleaseConflict(task)}
       ${renderDeploymentRepair(task, releaseDetailsOpen)}
-      ${canChooseDeployment ? renderDeploymentControls(task) : ""}
+      ${canChooseDeployment && task.status === "waiting_user" && task.result?.deploymentParameterCheck
+        ? `<div class="result-action-buttons"><button type="button" class="button primary" id="openDeploymentParameters">选择部署方式</button></div>
+          <dialog id="deploymentParametersDialog" aria-labelledby="deploymentParametersTitle">
+            <div class="usage-panel">
+              <h2 id="deploymentParametersTitle">确认部署启动参数</h2>
+              <p>${escapeHTML(task.result.deploymentParameterCheck.reason)}</p>
+              ${renderDeploymentControls(task)}
+              <button type="button" class="button" id="closeDeploymentParameters">稍后处理</button>
+            </div>
+          </dialog>`
+        : canChooseDeployment ? renderDeploymentControls(task) : ""}
       ${canRetry || canStartReleaseStep || canSkipReleaseStep ? `<div class="result-action-buttons">
         ${canRetry || canStartReleaseStep ? `<button type="button" class="button primary" id="runReleaseStep" data-action="${canRetry ? "retry" : "start_release_step"}" data-step-id="${escapeHTML(currentReleaseStep.id)}" ${releaseControlsDisabled ? "disabled" : ""}>${canRetry ? "重试失败步骤" : "继续旧发布"}</button>` : ""}
         ${canSkipReleaseStep ? `<button type="button" class="button" id="skipReleaseStep" data-step-id="${escapeHTML(currentReleaseStep.id)}" data-step-name="${escapeHTML(currentReleaseStep.name)}" ${releaseControlsDisabled ? "disabled" : ""}>跳过当前步骤</button>` : ""}
@@ -2102,6 +2114,7 @@ function renderWorkspace({ entering = false } = {}) {
     ? `<button type="button" id="codexWorkMode" class="codex-mode-badge ${selectedCodexMode}" title="切换至${selectedCodexMode === "plan" ? defaultModeLabel : " Plan"}"><span class="mode-indicator" aria-hidden="true"></span>Codex · ${selectedCodexMode === "plan" ? "Plan" : defaultModeLabel}</button>`
     : '<span class="codex-mode-badge default"><span class="mode-indicator"></span>Codex · 默认</span>';
   const previousCenter = $(".workspace-center");
+  const deploymentDialogWasOpen = $("#deploymentParametersDialog")?.open;
   const sameWorkspace = !entering && previousCenter?.dataset.taskId === task.id;
   const centerScrollTop = sameWorkspace ? previousCenter.scrollTop : 0;
   const centerWasAtBottom = sameWorkspace && previousCenter.scrollHeight > previousCenter.clientHeight &&
@@ -2337,7 +2350,7 @@ function renderWorkspace({ entering = false } = {}) {
   });
   $("#sendMessage").dataset.gated = String(gated);
   $("#messageInput").dataset.phaseGated = String(gated);
-  renderConversation(false, conversationTop);
+  renderConversation(entering, conversationTop);
   if (resultsOpen || (inRelease && previousReleasePanel)) {
     center.scrollTop = centerWasAtBottom ? center.scrollHeight : centerScrollTop;
   }
@@ -2463,6 +2476,19 @@ function renderWorkspace({ entering = false } = {}) {
     event.preventDefault();
     void runButtonRequest(revisionButton, () => sendMessage({ revision: true }));
   });
+  const deploymentParametersDialog = $("#deploymentParametersDialog");
+  if (deploymentParametersDialog) {
+    const open = () => { if (!deploymentParametersDialog.open) deploymentParametersDialog.showModal(); };
+    $("#openDeploymentParameters").addEventListener("click", open);
+    $("#closeDeploymentParameters").addEventListener("click", () => deploymentParametersDialog.close());
+    const checkKey = JSON.stringify([task.id, task.result?.releaseRounds?.length || 0, task.result.deploymentParameterCheck]);
+    if (deploymentDialogWasOpen || state.deploymentCheckShown !== checkKey) {
+      state.deploymentCheckShown = checkKey;
+      open();
+    }
+  } else {
+    state.deploymentCheckShown = null;
+  }
   $("#releaseDeploymentArgs")?.addEventListener("input", (event) => {
     event.target.setCustomValidity("");
     state.deploymentDrafts.set(task.id, event.target.value);
@@ -2872,6 +2898,43 @@ $("#closeDirectoryDialog").addEventListener("click", () => $("#directoryDialog")
 $("#cancelDirectory").addEventListener("click", () => $("#directoryDialog").close());
 $("#directoryDialog").addEventListener("click", (event) => { if (event.target === $("#directoryDialog")) $("#directoryDialog").close(); });
 
+let stableReleasePoll;
+let stableReleaseRunning = false;
+const stableReleaseButton = $("#updateStable");
+
+function displayStableRelease(status, message) {
+  const panel = $("#stableReleaseStatus");
+  panel.dataset.status = status;
+  panel.classList.toggle("hidden", status === "idle");
+  $("#stableReleaseMessage").textContent = message || "";
+  stableReleaseRunning = status === "running";
+  stableReleaseButton.disabled = stableReleaseRunning;
+}
+
+async function refreshStableRelease() {
+  window.clearTimeout(stableReleasePoll);
+  try {
+    const release = await api("/api/stable-release");
+    displayStableRelease(release.status, release.message);
+  } catch {
+    if (stableReleaseRunning) displayStableRelease("running", "等待工作台服务恢复，更新仍在执行。");
+  }
+  if (stableReleaseRunning) stableReleasePoll = window.setTimeout(refreshStableRelease, 1800);
+}
+
+bindRequestClick(stableReleaseButton, async () => {
+  if (stableReleaseRunning) return;
+  displayStableRelease("running", "正在启动稳定版更新…");
+  try {
+    const release = await api("/api/stable-release", { method: "POST", body: "{}" });
+    displayStableRelease(release.status, release.message);
+    if (stableReleaseRunning) void refreshStableRelease();
+  } catch (error) {
+    displayStableRelease("failed", error.message);
+  }
+});
+void refreshStableRelease();
+
 $("#newTask").addEventListener("click", () => $("#createDialog").showModal());
 $("#cancelCreate").addEventListener("click", () => $("#createDialog").close());
 $("#emptyNew").addEventListener("click", () => {
@@ -2923,6 +2986,8 @@ function renderPendingCreation(data, startedAt) {
     detailsButton.textContent = expanded ? "关闭运行事件" : "运行事件";
   });
   renderRuntimeEvents([{ kind: "system", message: "正在创建任务", createdAt: startedAt }]);
+  const conversation = $(".conversation-list");
+  conversation.scrollTop = conversation.scrollHeight;
 }
 
 $("#createForm").addEventListener("submit", (event) => {
