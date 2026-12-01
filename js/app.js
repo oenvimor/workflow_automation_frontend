@@ -1,25 +1,27 @@
 import { createGitExplorer } from "./git.js";
 import { runButtonRequest, trackRequestButton } from "./request-button.js";
 const $ = (selector) => document.querySelector(selector);
-let darkTheme = localStorage.getItem("workflow.theme") === "dark";
-document.documentElement.dataset.theme = darkTheme ? "dark" : "light";
-function refreshThemeButtons() {
-  document.querySelectorAll("[data-theme-toggle]").forEach((button) => {
-    button.textContent = darkTheme ? "深色模式" : "浅色模式";
-    button.setAttribute("aria-checked", String(darkTheme));
-  });
+const themeSelect = $("#themeSelect");
+let theme = localStorage.getItem("workflow.theme") === "dark" ? "dark" : "light";
+document.documentElement.dataset.theme = theme;
+
+function updateThemeSelection() {
+  const selection = themeSelect.value === "1" ? "dark" : "light";
+  themeSelect.closest(".settings-theme-slider").dataset.selection = selection;
+  themeSelect.setAttribute("aria-valuetext", selection === "dark" ? "深色模式" : "浅色模式");
+  return selection;
 }
-document.addEventListener("click", (event) => {
-  if (!event.target.closest("[data-theme-toggle]")) return;
-  darkTheme = !darkTheme;
-  document.documentElement.dataset.theme = darkTheme ? "dark" : "light";
-  localStorage.setItem("workflow.theme", darkTheme ? "dark" : "light");
-  refreshThemeButtons();
-});
-refreshThemeButtons();
+
+themeSelect.addEventListener("input", updateThemeSelection);
 
 const messageImageTypes = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+const defaultArchiveGroup = { id: "default", name: "默认分组" };
+const taskPageSizes = [10, 20, 50, 100];
+const savedTaskPageSize = Number(localStorage.getItem("workflow.taskPageSize"));
+
 const state = {
+  archiveGroups: [defaultArchiveGroup], archiveGroupFilter: defaultArchiveGroup.id, taskPage: 1,
+  taskPageSize: taskPageSizes.includes(savedTaskPageSize) ? savedTaskPageSize : 10,
   speedMode: localStorage.getItem("workflow.speedMode") || "default",
   tasks: [], filter: "all", selected: null, conversation: [],
   deploymentDrafts: new Map(), sqlMigrationDrafts: new Map(),
@@ -220,8 +222,7 @@ function executionCommandsHTML(message) {
   const steps = message.steps || [];
   if (!steps.length) return "";
   const key = `${state.selected?.id}:${steps[0].id}`;
-  const stepItems = steps.map((step) => executionStepHTML(step, key, message.streaming)).join("");
-  if (message.streaming) return stepItems;
+  const stepItems = steps.map((step) => executionStepHTML(step, key, false)).join("");
   return `<details class="execution-commands" data-execution-commands="${escapeHTML(key)}" ${expandedExecutionCommands.has(key) ? "open" : ""}>
     <summary>执行步骤 · ${steps.length} 项</summary>${stepItems}
   </details>`;
@@ -319,19 +320,20 @@ function conversationHTML() {
     }
     if (!conflictResolution || message.role !== "codex") messages.push({ message, text: conversationText(message) });
   }
-  const liveActivity = messages.filter(({ message }) => message.streaming).map(({ message }) => {
-    const runningCommand = message.steps?.some((step) => step.command && step.status === "running");
-    const activity = runningCommand ? "正在执行命令" : message.activity || "思考中";
+  const liveActivity = messages.filter(({ message }) => message.streaming && !message.finalAnswer).map(({ message }) => {
+    const step = message.steps?.findLast((item) => item.status === "running");
+    const activity = step?.command ? "正在执行命令" : step ? "正在执行" : message.activity || "思考中";
+    const key = step && `${state.selected?.id}:${message.steps[0].id}`;
     return `<div class="conversation-activity">
       <div class="codex-activity" role="status"><span class="activity-orb"></span><span class="activity-label">${fileChangeLabelHTML(activity) || escapeHTML(activity)}</span><span class="activity-dots"><i></i><i></i><i></i></span></div>
-      ${executionCommandsHTML(message)}
+      ${step ? executionStepHTML(step, key, true) : ""}
     </div>`;
   }).join("");
   const replies = messages
     .filter(({ message, text }) => message.role !== "system" || text !== "工作台自动续跑开发")
-    .filter(({ message, text }) => text || message.images?.length || message.imagePreviews?.length || (!message.streaming && message.steps?.length))
+    .filter(({ message, text }) => text || message.images?.length || message.imagePreviews?.length || ((!message.streaming || message.finalAnswer) && message.steps?.length))
     .map(({ message, text }) => message.role === "system" ? `<div class="conversation-notice" role="status">${escapeHTML(text)}</div>` : `<div class="conversation-entry ${message.role === "user" ? "user" : "codex"}">
-    ${!message.streaming ? executionCommandsHTML(message) : ""}
+    ${!message.streaming || message.finalAnswer ? executionCommandsHTML(message) : ""}
     <div class="conversation-message ${message.role === "user" ? "user" : "codex"}">
       ${text ? `<div class="conversation-text">${renderMarkdown(text)}</div>` : ""}${conversationImagesHTML(message)}
     </div>${conversationFooterHTML(message, text)}
@@ -579,6 +581,7 @@ function startConversationStream(taskID) {
         lastMessage.rawText = rawText;
         lastMessage.text = visibleText;
         lastMessage.streaming = !update.completed;
+        lastMessage.finalAnswer = update.finalAnswer;
         if (update.createdAt && (update.completed || !lastMessage.createdAt)) lastMessage.createdAt = update.createdAt;
         lastMessage.steps = update.steps || lastMessage.steps || [];
         state.activeStreamMessage = update.completed ? null : lastMessage;
@@ -589,9 +592,16 @@ function startConversationStream(taskID) {
           text: visibleText,
           rawText: update.text || "",
           steps: update.steps || [],
+          finalAnswer: update.finalAnswer,
           streaming: !update.completed,
         };
         state.conversation.push(state.activeStreamMessage);
+      }
+    } else if (update.type === "final_answer") {
+      if (state.activeStreamMessage) {
+        state.activeStreamMessage.finalAnswer = true;
+        const firstStep = state.activeStreamMessage.steps?.[0];
+        if (firstStep) expandedExecutionCommands.delete(`${taskID}:${firstStep.id}`);
       }
     } else if (update.type === "step") {
       if (!state.activeStreamMessage) {
@@ -603,7 +613,7 @@ function startConversationStream(taskID) {
         const index = steps.findIndex((step) => step.id === update.step.id);
         if (index >= 0) steps[index] = update.step;
         else steps.push(update.step);
-        state.activeStreamMessage.activity = update.step.command ? "处理中" : update.step.label;
+        state.activeStreamMessage.activity = "处理中";
       }
     } else if (update.type === "delta") {
       state.codexActive = true;
@@ -949,6 +959,7 @@ async function refreshTasks() {
     state.tasks = result?.list || [];
     $("#globalError").classList.add("hidden");
     renderRows();
+    if (state.filter === "archived") await refreshArchiveGroups();
   } catch (error) {
     $("#globalError").textContent = `无法读取工作台数据：${error.message}`;
     $("#globalError").classList.remove("hidden");
@@ -1001,7 +1012,12 @@ function setConnection(name, value) {
 
 function renderRows() {
   const tasks = state.tasks.filter((task) => {
-    if (state.filter === "archived") return isArchived(task);
+    if (state.filter === "archived") {
+      if (!isArchived(task)) return false;
+      const group = task.archiveGroupId || defaultArchiveGroup.id;
+      return group === state.archiveGroupFilter ||
+        state.archiveGroups.some(({ id, parentId }) => id === group && parentId === state.archiveGroupFilter);
+    }
     if (isArchived(task)) return false;
     if (state.filter === "waiting") return needsUserAction(task);
     if (state.filter === "done") return isCompleted(task);
@@ -1020,9 +1036,15 @@ function renderRows() {
   const waitingCount = activeTasks.filter(needsUserAction).length;
   $("#waitingCount").textContent = waitingCount;
   $("#waitingCount").classList.toggle("hidden", waitingCount === 0);
+  $("#archiveFilterBar").classList.toggle("hidden", state.filter !== "archived");
+  const pageCount = Math.ceil(tasks.length / state.taskPageSize);
+  state.taskPage = Math.min(state.taskPage, Math.max(1, pageCount));
+  const pageStart = (state.taskPage - 1) * state.taskPageSize;
+  renderTaskPages(pageCount);
   const rows = $("#taskRows");
+  rows.style.setProperty("--task-slots", String(pageCount > 1 ? state.taskPageSize : 0));
   const existing = new Map([...rows.querySelectorAll(".task-row")].map((row) => [row.dataset.id, row]));
-  tasks.forEach((task, index) => {
+  tasks.slice(pageStart, pageStart + state.taskPageSize).forEach((task, index) => {
     const [label, style, icon] = taskState(task);
     let row = existing.get(task.id);
     if (!row) {
@@ -1038,7 +1060,8 @@ function renderRows() {
     }
     row.setAttribute("aria-label", `打开任务：${task.title}`);
     row.querySelector(".task-name").textContent = task.title;
-    row.querySelector(".task-sub").textContent = `创建于 ${timeAgo(task.createdAt)}`;
+    const groupName = isArchived(task) ? archiveGroupPath(task.archiveGroupId || defaultArchiveGroup.id) : "";
+    row.querySelector(".task-sub").textContent = `${groupName ? groupName + " · " : ""}创建于 ${timeAgo(task.createdAt)}`;
     const repository = row.querySelector(".repo");
     repository.textContent = task.repositoryPath;
     repository.title = task.repositoryPath;
@@ -1067,6 +1090,7 @@ function renderRows() {
   document.querySelectorAll(".filter").forEach((item) => {
     item.setAttribute("aria-selected", String(item.dataset.filter === state.filter));
   });
+  positionTaskSelections();
 }
 
 async function openTask(id) {
@@ -1367,8 +1391,6 @@ function showTaskWorkspace() {
   if (window.innerWidth > 800) setWorkspaceSidebarWidth(rememberedSidebarWidth > 0 ? rememberedSidebarWidth : 280);
   document.body.classList.add("workspace-active");
   $("#listPage").classList.add("hidden");
-  $("#settingsPage").classList.add("hidden");
-  $(".top-actions").classList.remove("hidden");
   $("#workspacePage").classList.remove("hidden");
   $("#pageTitle").textContent = "任务工作区";
 }
@@ -1446,7 +1468,7 @@ function confirmNearButton(selector, title, description, confirmLabel) {
     });
     popup.querySelector("[data-cancel]").addEventListener("click", () => popup.hidePopover());
     popup.querySelector("[data-confirm]").addEventListener("click", () => { confirmed = true; popup.hidePopover(); });
-    document.body.append(popup);
+    (anchor.closest("dialog[open]") || document.body).append(popup);
     popup.showPopover();
     position();
     window.addEventListener("resize", position);
@@ -2456,7 +2478,7 @@ function renderWorkspace({ entering = false } = {}) {
     ${phaseRetry ? `<button type="button" class="button primary" id="retryPhase" ${phaseBusy ? "disabled" : ""}>重试当前阶段</button>` : ""}
     <button type="button" class="button" id="skipPhase" ${phaseBusy ? 'disabled title="请先结束当前执行"' : ""}>跳过当前阶段</button>` : "";
 
-  $("#workspace").innerHTML = `<div class="workspace-head"><div class="workspace-heading"><h2>${escapeHTML(task.title)}</h2><p>${escapeHTML(task.repositoryPath)}</p></div><div class="workspace-actions">${phaseActions}<button type="button" class="button" id="releaseSessionLock" title="关闭当前任务的 Codex 会话并释放写入锁" ${!task.codexThreadId || task.codexActive || isCodexActive() ? "disabled" : ""}>释放会话写入锁</button><button type="button" class="button refresh-workspace-button" id="refreshWorkspace" aria-label="刷新" title="刷新"><span class="refresh-icon" aria-hidden="true">↻</span></button><button type="button" class="button" id="toggleWorkspaceDetails" aria-expanded="false" aria-controls="workspaceDetails">运行事件</button><button class="button ${isArchived(task) ? "" : "archive-button"}" id="toggleArchive">${isArchived(task) ? "恢复任务" : "归档任务"}</button></div></div><div class="phasebar">${phaseSteps}</div>${archivedNotice}
+  $("#workspace").innerHTML = `<div class="workspace-head"><div class="workspace-heading"><h2>${escapeHTML(task.title)}</h2><p>${escapeHTML(task.repositoryPath)}</p></div><div class="workspace-actions">${phaseActions}<button type="button" class="button" id="releaseSessionLock" title="关闭当前任务的 Codex 会话并释放写入锁" ${!task.codexThreadId || task.codexActive || isCodexActive() ? "disabled" : ""}>释放会话写入锁</button><button type="button" class="button refresh-workspace-button" id="refreshWorkspace" aria-label="刷新" title="刷新"><span class="refresh-icon" aria-hidden="true">↻</span></button><button type="button" class="button" id="toggleWorkspaceDetails" aria-expanded="false" aria-controls="workspaceDetails">运行事件</button>${isArchived(task) ? '<button type="button" class="button" id="moveArchivedTask">移动分组</button>' : ""}<button class="button ${isArchived(task) ? "" : "archive-button"}" id="toggleArchive">${isArchived(task) ? "恢复任务" : "归档任务"}</button></div></div><div class="phasebar">${phaseSteps}</div>${archivedNotice}
     <div class="workspace-grid"><div><div id="approvalSlot">${blocker}</div>${resultVisible ? result : ""}
       <section class="workspace-panel conversation-panel ${conversationOpen ? "" : "is-collapsed"}"><button type="button" class="panel-title conversation-toggle" aria-controls="conversationBody" aria-expanded="${conversationOpen}">Codex 会话</button><div id="conversationUsageNotice" class="conversation-usage-notice" role="status" hidden>${usageLimitMessage}</div><div class="panel-body conversation-list" id="conversationBody">
         ${state.conversationError ? `<div class="form-error">无法从 Codex 读取会话：${escapeHTML(state.conversationError)}</div>` : '<div class="task-sub">会话中暂无消息</div>'}
@@ -2761,6 +2783,7 @@ function renderWorkspace({ entering = false } = {}) {
   const archiveButton = $("#toggleArchive");
   trackRequestButton(archiveButton, `${task.id}:archive`);
   archiveButton.addEventListener("click", () => void toggleArchive());
+  $("#moveArchivedTask")?.addEventListener("click", () => void openArchiveTask(true));
 }
 
 async function sendMessage({ revision = false } = {}) {
@@ -3017,28 +3040,393 @@ async function sendRiskDecisions() {
   }
 }
 
+function positionLiquidSelection(container, selector) {
+  const selected = container.querySelector(selector);
+  if (!selected || !selected.offsetWidth) {
+    container.classList.remove("has-liquid-selection");
+    return;
+  }
+  container.style.setProperty("--selection-x", `${selected.offsetLeft}px`);
+  container.style.setProperty("--selection-y", `${selected.offsetTop}px`);
+  container.style.setProperty("--selection-width", `${selected.offsetWidth}px`);
+  container.style.setProperty("--selection-height", `${selected.offsetHeight}px`);
+  container.classList.add("has-liquid-selection");
+}
+
+function positionTaskSelections() {
+  positionLiquidSelection($("#filters"), '[aria-selected="true"]');
+  positionLiquidSelection($("#taskPages"), '[aria-current="page"]');
+}
+window.addEventListener("resize", positionTaskSelections);
+
+function renderTaskPages(pageCount) {
+  const pages = $("#taskPages");
+  if (Number(pages.dataset.count) === pageCount && Number(pages.dataset.current) === state.taskPage) return;
+  const focusedPage = pages.contains(document.activeElement);
+  pages.dataset.count = String(pageCount);
+  pages.dataset.current = String(state.taskPage);
+  pages.innerHTML = pageCount > 1 ? Array.from({ length: pageCount }, (_, i) => {
+    const page = i + 1;
+    return `<button type="button" class="page-button" data-task-page="${page}" aria-label="第 ${page} 页"${page === state.taskPage ? ' aria-current="page"' : ""}>${page}</button>`;
+  }).join("") : "";
+  if (focusedPage) (pages.querySelector("[aria-current]") || $("#taskPageSize")).focus();
+}
+
+$("#taskPageSize").value = String(state.taskPageSize);
+$("#taskPageSize").addEventListener("change", (event) => {
+  state.taskPageSize = Number(event.target.value);
+  state.taskPage = 1;
+  localStorage.setItem("workflow.taskPageSize", String(state.taskPageSize));
+  renderRows();
+});
+$("#taskPages").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-task-page]");
+  if (!button) return;
+  state.taskPage = Number(button.dataset.taskPage);
+  renderRows();
+});
+
+function archiveGroupPath(id) {
+  const group = state.archiveGroups.find((item) => item.id === id);
+  if (!group) return "";
+  const parent = state.archiveGroups.find((item) => item.id === group.parentId);
+  return parent ? `${parent.name} / ${group.name}` : group.name;
+}
+
+function archiveSiblings(parentId = "") {
+  return state.archiveGroups.filter((group) => (group.parentId || "") === parentId)
+    .toSorted((a, b) => (a.position || 0) - (b.position || 0) || a.name.localeCompare(b.name, "zh-CN"));
+}
+
+function orderedArchiveGroups() {
+  return archiveSiblings().flatMap((group) => [group, ...archiveSiblings(group.id)]);
+}
+
+function renderArchiveGroupOptions(targetID) {
+  const options = orderedArchiveGroups().map(({ id }) =>
+    `<option value="${escapeHTML(id)}">${escapeHTML(archiveGroupPath(id))}</option>`).join("");
+  const filter = $("#archiveGroupFilter");
+  filter.innerHTML = options;
+  if (!state.archiveGroups.some(({ id }) => id === state.archiveGroupFilter)) state.archiveGroupFilter = defaultArchiveGroup.id;
+  filter.value = state.archiveGroupFilter;
+  const target = $("#archiveTargetGroup");
+  const selection = targetID ?? target.value;
+  target.innerHTML = options;
+  target.value = state.archiveGroups.some(({ id }) => id === selection) ? selection : defaultArchiveGroup.id;
+}
+
+let archiveGroupsRevision = 0;
+async function refreshArchiveGroups() {
+  const revision = ++archiveGroupsRevision;
+  const result = await api("/api/archive-groups");
+  if (revision !== archiveGroupsRevision) return;
+  state.archiveGroups = result.list;
+  renderArchiveGroupOptions();
+  if (state.filter === "archived") renderRows();
+}
+
+$("#archiveGroupFilter").addEventListener("change", (event) => {
+  state.archiveGroupFilter = event.target.value;
+  state.taskPage = 1;
+  renderRows();
+});
+renderArchiveGroupOptions();
+
+const archiveGroupsDialog = $("#archiveGroupsDialog");
+const archiveTaskDialog = $("#archiveTaskDialog");
+const archiveGroupForm = $("#archiveGroupForm");
+let archiveGroupEdit = null;
+let taskToArchive = null;
+let movingArchivedTask = false;
+
+const archiveGroupIcons = {
+  createChild: '<path d="M8 3v10M3 8h10"/>',
+  deleteGroup: '<path d="M3 8h10"/>',
+  renameGroup: '<path d="m10.5 3.5 2 2M3 13l3-.6 7-7a1.4 1.4 0 0 0-2-2l-7 7L3 13Z"/>',
+  dragGroup: '<path d="M5 4h6M5 8h6M5 12h6"/>',
+};
+function archiveGroupIcon(action, label, id) {
+  const attribute = action.replace(/[A-Z]/g, (letter) => "-" + letter.toLowerCase());
+  return `<button type="button" class="archive-group-icon${action === "dragGroup" ? ' archive-drag-handle" draggable="true' : ""}" data-${attribute}="${escapeHTML(id)}" aria-label="${escapeHTML(label)}" title="${escapeHTML(label)}"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${archiveGroupIcons[action]}</svg></button>`;
+}
+
+function renderArchiveGroupList() {
+  const siblingCounts = new Map();
+  for (const { parentId = "" } of state.archiveGroups) {
+    siblingCounts.set(parentId, (siblingCounts.get(parentId) || 0) + 1);
+  }
+  $("#archiveGroupList").innerHTML = orderedArchiveGroups().map(({ id, parentId, name }) =>
+    `<div class="archive-group-row${parentId ? " is-child" : ""}" data-group-id="${escapeHTML(id)}" data-parent-id="${escapeHTML(parentId || "")}"><span title="${escapeHTML(archiveGroupPath(id))}">${escapeHTML(name)}</span>
+      <div class="archive-group-actions">
+        ${parentId ? "" : archiveGroupIcon("createChild", `在「${name}」下新建二级分组`, id)}
+        ${id === defaultArchiveGroup.id ? "" : archiveGroupIcon("deleteGroup", `删除「${name}」`, id)}
+        ${archiveGroupIcon("renameGroup", `重命名「${name}」`, id)}
+        ${siblingCounts.get(parentId || "") > 1 ? archiveGroupIcon("dragGroup", `排序「${name}」，拖动或按上下方向键`, id) : ""}
+      </div>
+    </div>`).join("");
+}
+
+async function deleteArchiveGroup(group, button) {
+  const removedIDs = new Set([group.id, ...archiveSiblings(group.id).map(({ id }) => id)]);
+  const message = removedIDs.size > 1 ? "此分组及其二级分组将被删除，其中的任务会移到默认分组。" : "此分组中的任务会移到默认分组。";
+  if (!await confirmNearButton(`[data-delete-group="${CSS.escape(group.id)}"]`, `删除「${group.name}」？`, message, "确认删除")) return;
+  trackRequestButton(button, `delete-archive-group:${group.id}`);
+  await runButtonRequest(button, async () => {
+    try {
+      await api(`/api/archive-groups/${encodeURIComponent(group.id)}`, { method: "DELETE" });
+      if (removedIDs.has(archiveGroupEdit?.parentId)) archiveGroupForm.classList.add("hidden");
+      state.tasks = state.tasks.map((task) => removedIDs.has(task.archiveGroupId) ? { ...task, archiveGroupId: defaultArchiveGroup.id } : task);
+      await refreshArchiveGroups();
+      if (state.filter === "archived") await refreshTasks();
+      renderArchiveGroupList();
+      $("#archiveGroupError").textContent = "";
+    } catch (error) {
+      $("#archiveGroupError").textContent = error.message;
+    }
+  });
+}
+
+let draggedArchiveGroup = null;
+let archiveSortPending = false;
+const archiveGroupList = $("#archiveGroupList");
+
+async function reorderArchiveGroup(groupId, targetId, after) {
+  if (archiveSortPending || groupId === targetId) return;
+  const group = state.archiveGroups.find(({ id }) => id === groupId);
+  const target = state.archiveGroups.find(({ id }) => id === targetId);
+  if (!group || !target || (group.parentId || "") !== (target.parentId || "")) return;
+  const parentId = group.parentId || "";
+  const ids = archiveSiblings(parentId).map(({ id }) => id).filter((id) => id !== groupId);
+  ids.splice(ids.indexOf(targetId) + Number(after), 0, groupId);
+  archiveSortPending = true;
+  try {
+    await api("/api/archive-groups/order", { method: "PUT", body: JSON.stringify({ parentId, ids }) });
+    await refreshArchiveGroups();
+    renderArchiveGroupList();
+    archiveGroupList.querySelector(`[data-drag-group="${CSS.escape(groupId)}"]`)?.focus();
+    $("#archiveGroupError").textContent = "";
+  } catch (error) {
+    $("#archiveGroupError").textContent = error.message;
+  } finally {
+    archiveSortPending = false;
+  }
+}
+
+function clearArchiveDropMarker() {
+  archiveGroupList.querySelector("[data-drop-position]")?.removeAttribute("data-drop-position");
+}
+archiveGroupList.addEventListener("dragstart", (event) => {
+  const handle = event.target.closest("[data-drag-group]");
+  if (!handle || archiveSortPending) {
+    event.preventDefault();
+    return;
+  }
+  draggedArchiveGroup = handle.closest("[data-group-id]");
+  event.dataTransfer.effectAllowed = "move";
+  event.dataTransfer.setData("text/plain", draggedArchiveGroup.dataset.groupId);
+});
+archiveGroupList.addEventListener("dragover", (event) => {
+  const row = event.target.closest("[data-group-id]");
+  clearArchiveDropMarker();
+  if (!draggedArchiveGroup || !row || row === draggedArchiveGroup || row.dataset.parentId !== draggedArchiveGroup.dataset.parentId) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = "move";
+  const rect = row.getBoundingClientRect();
+  row.dataset.dropPosition = event.clientY >= rect.top + rect.height / 2 ? "after" : "before";
+});
+archiveGroupList.addEventListener("drop", (event) => {
+  const row = event.target.closest("[data-drop-position]");
+  if (!draggedArchiveGroup || !row) return;
+  event.preventDefault();
+  void reorderArchiveGroup(draggedArchiveGroup.dataset.groupId, row.dataset.groupId, row.dataset.dropPosition === "after");
+  clearArchiveDropMarker();
+});
+archiveGroupList.addEventListener("dragend", () => {
+  draggedArchiveGroup = null;
+  clearArchiveDropMarker();
+});
+archiveGroupList.addEventListener("keydown", (event) => {
+  const handle = event.target.closest("[data-drag-group]");
+  if (!handle || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
+  event.preventDefault();
+  const row = handle.closest("[data-group-id]");
+  const siblings = archiveSiblings(row.dataset.parentId);
+  const index = siblings.findIndex(({ id }) => id === row.dataset.groupId);
+  const after = event.key === "ArrowDown";
+  const target = siblings[index + (after ? 1 : -1)];
+  if (target) void reorderArchiveGroup(row.dataset.groupId, target.id, after);
+});
+
+function editArchiveGroup({ parent } = {}) {
+  archiveGroupEdit = { parentId: parent?.id };
+  $("#archiveGroupName").value = "";
+  $("#archiveGroupError").textContent = "";
+  archiveGroupForm.classList.remove("hidden");
+  $("#archiveGroupName").focus();
+}
+
+function renameArchiveGroupInline(group, row) {
+  const previous = archiveGroupList.querySelector(".archive-inline-rename");
+  if (previous) {
+    if (previous.closest("[data-group-id]") === row) {
+      previous.querySelector("input").focus();
+      return;
+    }
+    previous.querySelector("[data-cancel-rename]").click();
+  }
+  const nameLabel = row.querySelector("span");
+  const form = document.createElement("form");
+  form.className = "archive-inline-rename";
+  form.innerHTML = '<input aria-label="分组名称" maxlength="80" required><button type="submit" class="archive-group-icon" aria-label="保存名称" title="保存名称">✓</button><button type="button" class="archive-group-icon" data-cancel-rename aria-label="取消修改" title="取消修改">×</button>';
+  const input = form.querySelector("input");
+  input.value = group.name;
+  const cancel = () => {
+    form.replaceWith(nameLabel);
+    row.querySelector("[data-rename-group]").focus();
+  };
+  form.querySelector("[data-cancel-rename]").addEventListener("click", cancel);
+  form.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      cancel();
+    }
+  });
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const name = input.value.trim();
+    if (!name) {
+      $("#archiveGroupError").textContent = "请输入分组名称";
+      return;
+    }
+    const button = form.querySelector("[type=submit]");
+    trackRequestButton(button, `rename-archive-group:${group.id}`);
+    void runButtonRequest(button, async () => {
+      try {
+        await api(`/api/archive-groups/${encodeURIComponent(group.id)}`, { method: "PATCH", body: JSON.stringify({ name }) });
+        archiveGroupsRevision++;
+        state.archiveGroups = state.archiveGroups.map((item) => item.id === group.id ? { ...item, name } : item);
+        renderArchiveGroupOptions();
+        renderArchiveGroupList();
+        archiveGroupList.querySelector(`[data-rename-group="${CSS.escape(group.id)}"]`)?.focus();
+        if (state.filter === "archived") renderRows();
+        $("#archiveGroupError").textContent = "";
+      } catch (error) {
+        $("#archiveGroupError").textContent = error.message;
+      }
+    });
+  });
+  $("#archiveGroupError").textContent = "";
+  nameLabel.replaceWith(form);
+  input.focus();
+  input.select();
+}
+
+async function openArchiveGroups() {
+  if (archiveGroupsDialog.open) return;
+  archiveGroupForm.classList.add("hidden");
+  $("#archiveGroupError").textContent = "";
+  renderArchiveGroupList();
+  archiveGroupsDialog.showModal();
+  try {
+    await refreshArchiveGroups();
+    renderArchiveGroupList();
+  } catch (error) {
+    $("#archiveGroupError").textContent = error.message;
+  }
+}
+
+$("#manageArchiveGroups").addEventListener("click", openArchiveGroups);
+$("#manageArchiveTarget").addEventListener("click", openArchiveGroups);
+$("#closeArchiveGroups").addEventListener("click", () => archiveGroupsDialog.close());
+$("#createRootArchiveGroup").addEventListener("click", () => editArchiveGroup());
+$("#cancelArchiveGroup").addEventListener("click", () => archiveGroupForm.classList.add("hidden"));
+$("#archiveGroupList").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-create-child], [data-rename-group], [data-delete-group]");
+  if (!button) return;
+  const { createChild, renameGroup, deleteGroup } = button.dataset;
+  const group = state.archiveGroups.find(({ id }) => id === (createChild || renameGroup || deleteGroup));
+  if (!group) return;
+  if (deleteGroup) void deleteArchiveGroup(group, button);
+  else if (createChild) editArchiveGroup({ parent: group });
+  else renameArchiveGroupInline(group, button.closest("[data-group-id]"));
+});
+archiveGroupForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const edit = archiveGroupEdit;
+  const name = $("#archiveGroupName").value.trim();
+  if (!name) {
+    $("#archiveGroupError").textContent = "请输入分组名称";
+    return;
+  }
+  void runButtonRequest($("#saveArchiveGroup"), async () => {
+    try {
+      const group = await api("/api/archive-groups", {
+        method: "POST", body: JSON.stringify({ name, parentId: edit.parentId }),
+      });
+      archiveGroupsRevision++;
+      const siblings = archiveSiblings(edit.parentId);
+      group.position = (siblings.at(-1)?.position || 0) + 1;
+      state.archiveGroups.push(group);
+      renderArchiveGroupOptions(archiveTaskDialog.open ? group.id : undefined);
+      renderArchiveGroupList();
+      if (state.filter === "archived") renderRows();
+      if (archiveGroupEdit === edit) archiveGroupForm.classList.add("hidden");
+      $("#archiveGroupError").textContent = "";
+    } catch (error) {
+      $("#archiveGroupError").textContent = error.message;
+    }
+  });
+});
+
+$("#cancelArchiveTask").addEventListener("click", () => archiveTaskDialog.close());
+$("#archiveTaskForm").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const taskID = taskToArchive;
+  if (!taskID || state.selected?.id !== taskID) return;
+  void runButtonRequest($("#confirmArchiveTask"), async () => {
+    try {
+      const moving = movingArchivedTask;
+      await api(`/api/tasks/${encodeURIComponent(taskID)}/archive`, {
+        method: moving ? "PATCH" : "POST", body: JSON.stringify({ groupId: $("#archiveTargetGroup").value }),
+      });
+      if (taskToArchive === taskID && archiveTaskDialog.open) archiveTaskDialog.close();
+      if (state.selected?.id === taskID) {
+        if (moving) await refreshSelectedTask(taskID);
+        else $("#backToTasks").click();
+      }
+    } catch (error) {
+      $("#archiveTaskError").textContent = error.message;
+    }
+  });
+});
+
+async function openArchiveTask(moving = false) {
+  const task = state.selected;
+  if (!task || archiveTaskDialog.open) return;
+  taskToArchive = task.id;
+  movingArchivedTask = moving;
+  $("#archiveTaskTitle").textContent = moving ? "移动归档分组" : "归档任务";
+  $("#confirmArchiveTask").textContent = moving ? "确认移动" : "确认归档";
+  const groupID = task.archiveGroupId || defaultArchiveGroup.id;
+  renderArchiveGroupOptions(groupID);
+  $("#archiveTaskError").textContent = "";
+  archiveTaskDialog.showModal();
+  try {
+    await refreshArchiveGroups();
+    if (moving && archiveTaskDialog.open && taskToArchive === task.id) renderArchiveGroupOptions(groupID);
+  } catch (error) {
+    $("#archiveTaskError").textContent = error.message;
+  }
+}
+
 async function toggleArchive() {
   const task = state.selected;
   if (!task) return;
-  const restoring = isArchived(task);
-  if (!restoring) {
-    const confirmed = await confirmNearButton("#toggleArchive", "归档这个任务？", "归档后可在已归档列表中恢复，Codex 会话不会停止。", "确认归档");
-    if (!confirmed || state.selected?.id !== task.id) return;
-  }
+  if (!isArchived(task)) return openArchiveTask();
   return runButtonRequest($("#toggleArchive"), async () => {
     try {
-      await api(`/api/tasks/${task.id}/archive`, {
-        method: restoring ? "DELETE" : "POST",
-      });
-      if (restoring) {
-        await openTask(task.id);
-        return;
-      }
-      state.filter = "all";
-      document.querySelectorAll(".filter").forEach((item) => {
-        item.classList.toggle("active", item.dataset.filter === "all");
-      });
-      $("#backToTasks").click();
+      await api(`/api/tasks/${encodeURIComponent(task.id)}/archive`, { method: "DELETE" });
+      await openTask(task.id);
     } catch (error) {
       alert(error.message);
     }
@@ -3138,15 +3526,32 @@ bindRequestClick(stableReleaseButton, async () => {
 });
 void refreshStableRelease();
 
-function showSettings(open) {
-  $("#listPage").classList.toggle("hidden", open);
-  $("#settingsPage").classList.toggle("hidden", !open);
-  $(".top-actions").classList.toggle("hidden", open);
-  $("#pageTitle").textContent = open ? "设置" : "开发工作流";
-  $(open ? "#closeSettings" : "#openSettings").focus();
-}
-$("#openSettings").addEventListener("click", () => showSettings(true));
-$("#closeSettings").addEventListener("click", () => showSettings(false));
+const settingsDialog = $("#settingsDialog");
+$("#openSettings").addEventListener("click", (event) => {
+  themeSelect.value = theme === "dark" ? "1" : "0";
+  updateThemeSelection();
+  settingsDialog.showModal();
+  event.currentTarget.setAttribute("aria-expanded", "true");
+});
+$("#saveSettings").addEventListener("click", () => {
+  theme = updateThemeSelection();
+  document.documentElement.dataset.theme = theme;
+  localStorage.setItem("workflow.theme", theme);
+  settingsDialog.close();
+});
+settingsDialog.addEventListener("close", () => {
+  $("#openSettings").setAttribute("aria-expanded", "false");
+});
+
+settingsDialog.querySelector(".settings-menu").addEventListener("click", (event) => {
+  const item = event.target.closest("[data-settings-section]");
+  if (!item) return;
+  settingsDialog.querySelectorAll("[data-settings-section]").forEach((button) => {
+    if (button === item) button.setAttribute("aria-current", "true");
+    else button.removeAttribute("aria-current");
+    document.getElementById(button.dataset.settingsSection).hidden = button !== item;
+  });
+});
 
 $("#newTask").addEventListener("click", () => $("#createDialog").showModal());
 $("#cancelCreate").addEventListener("click", () => $("#createDialog").close());
@@ -3165,7 +3570,16 @@ bindRequestClick($("#backToTasks"), () => {
 });
 $("#filters").addEventListener("click", (event) => {
   const button = event.target.closest("[data-filter]"); if (!button) return;
+  if (state.filter !== "archived" && button.dataset.filter === "archived") {
+    state.archiveGroupFilter = defaultArchiveGroup.id;
+    $("#archiveGroupFilter").value = defaultArchiveGroup.id;
+  }
   state.filter = button.dataset.filter;
+  state.taskPage = 1;
+  if (state.filter === "archived") void refreshArchiveGroups().catch((error) => {
+    $("#globalError").textContent = error.message;
+    $("#globalError").classList.remove("hidden");
+  });
   document.querySelectorAll(".filter").forEach((item) => item.classList.toggle("active", item === button));
   renderRows();
 });

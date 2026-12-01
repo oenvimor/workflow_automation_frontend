@@ -1,7 +1,7 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f5f6f8"><meta name="description" content="Codex 本机研发工作流工作台"><title>开发工作流 · Codex</title><link rel="icon" type="image/svg+xml" href="/favicon.svg"><link rel="stylesheet" href="/css/style.css"></head>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f5f6f8"><meta name="description" content="Codex 本机研发工作流工作台"><title>本地开发工作流</title><link rel="icon" type="image/svg+xml" href="/favicon.svg"><link rel="stylesheet" href="/css/style.css"></head>
 <body><div class="app-shell">
-  <aside class="sidebar"><div class="brand"><div class="brand-mark">W</div><div><strong>Workflow</strong><span>本机开发工作台</span></div></div><button type="button" class="git-mobile-toggle hidden" id="toggleGitExplorer" aria-label="源代码管理" aria-expanded="false">⑂</button><section id="gitExplorer" class="git-explorer hidden" aria-label="源代码管理"></section>
+  <aside class="sidebar"><div class="brand"><div class="brand-mark">W</div><div class="brand-text"><strong>Workflow</strong><span>本机开发工作台</span></div><button type="button" class="sidebar-settings" id="openSettings" aria-label="设置" title="设置" aria-haspopup="dialog" aria-controls="settingsDialog" aria-expanded="false"><svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M9.4 2.5h5.2l.7 2.7 1.4.8 2.7-.8 2.6 4.5-2 1.9v1.6l2 1.9-2.6 4.5-2.7-.8-1.4.8-.7 2.7H9.4l-.7-2.7-1.4-.8-2.7.8L2 15.1l2-1.9v-1.6L2 9.7l2.6-4.5 2.7.8 1.4-.8.7-2.7ZM12 8.8a3.6 3.6 0 1 0 0 7.2 3.6 3.6 0 0 0 0-7.2Z"/></svg></button></div><button type="button" class="git-mobile-toggle hidden" id="toggleGitExplorer" aria-label="源代码管理" aria-expanded="false">⑂</button><section id="gitExplorer" class="git-explorer hidden" aria-label="源代码管理"></section>
     <div class="sidebar-footer">
     <section class="sidebar-usage" aria-label="模型用量">
       <div class="sidebar-usage-actions">
@@ -14,16 +14,55 @@
     <div class="side-bottom"><div class="side-label">连接状态</div><div class="connection"><i id="codexDot"></i><span>Codex</span><b id="codexState">检测中</b></div><div class="connection"><i id="mysqlDot"></i><span>MySQL</span><b id="mysqlState">检测中</b></div><div class="connection"><i class="dot muted"></i><span>Apifox</span><b>由 Codex MCP 提供</b></div><div class="user-chip"><div class="avatar">本</div><span>本机工作区</span><span class="more">···</span></div></div>
         </div>
     <div id="sidebarResizeHandle" class="sidebar-resize-handle" role="separator" tabindex="0" aria-orientation="vertical" aria-valuemin="220" aria-valuemax="460" aria-label="拖动调整左侧栏宽度" title="拖动调整左侧栏宽度"></div></aside>
-  <main class="main"><header class="topbar"><div><div class="eyebrow">LOCAL WORKFLOW</div><h1 id="pageTitle">开发工作流</h1></div><div class="top-actions"><span class="local-badge"><i></i>仅本机访问</span><button type="button" class="button" id="openSettings"><span aria-hidden="true">⚙</span>设置</button><button type="button" class="button" id="updateStable">更新到稳定版</button><button class="button primary" id="newTask">＋ 新建任务</button></div></header>
+  <main class="main"><header class="topbar"><div><div class="eyebrow">LOCAL WORKFLOW</div><h1 id="pageTitle">开发工作流</h1></div><div class="top-actions"><span class="local-badge"><i></i>仅本机访问</span><button type="button" class="button" id="updateStable">更新到稳定版</button><button class="button primary" id="newTask">＋ 新建任务</button></div></header>
     <div class="error-banner hidden" id="globalError"></div>
-    <section id="listPage"><div id="stableReleaseStatus" class="stable-release-status hidden" role="status"><span id="stableReleaseMessage"></span></div><div class="intro-row"><div><h2>任务</h2><p>在一个地方跟进 Codex 开发任务、阶段和需要你处理的事项。</p></div><div class="updated" id="taskCount">0 个任务</div></div><div class="filters" id="filters" role="tablist" aria-label="筛选任务"><button class="filter active" data-filter="all" role="tab" aria-selected="true">已创建</button><button class="filter" data-filter="running" role="tab" aria-selected="false">进行中 <span id="runningCount" class="filter-count hidden"></span></button><button class="filter" data-filter="waiting" role="tab" aria-selected="false">待处理 <span id="waitingCount" class="filter-count hidden"></span></button><button class="filter" data-filter="done" role="tab" aria-selected="false">已完成</button><button class="filter" data-filter="archived" role="tab" aria-selected="false">已归档</button></div><div class="task-table card"><div class="table-head" aria-hidden="true"><span>任务名称</span><span>仓库</span><span>当前阶段</span><span>状态</span><span>更新时间</span></div><div id="taskRows"></div><div class="empty hidden" id="empty"><div class="empty-icon">⌘</div><h3>从一个开发任务开始</h3><p>选择本地仓库并描述需求，工作台会把任务交给 Codex。</p><button class="button primary" id="emptyNew">创建第一个任务</button></div></div></section>
-    <section id="settingsPage" class="hidden" aria-labelledby="pageTitle">
-      <button type="button" class="back-link" id="closeSettings">← 所有任务</button>
-      <div class="settings-row"><h2>主题切换</h2><button type="button" class="button" data-theme-toggle role="switch" aria-label="深色模式" aria-checked="false">浅色模式</button></div>
-    </section>
+    <section id="listPage"><div id="stableReleaseStatus" class="stable-release-status hidden" role="status"><span id="stableReleaseMessage"></span></div><div class="intro-row"><div><h2>任务</h2><p>在一个地方跟进 Codex 开发任务、阶段和需要你处理的事项。</p></div><div class="updated" id="taskCount">0 个任务</div></div><div class="filters" id="filters" role="tablist" aria-label="筛选任务"><button class="filter active" data-filter="all" role="tab" aria-selected="true">已创建</button><button class="filter" data-filter="running" role="tab" aria-selected="false">进行中 <span id="runningCount" class="filter-count hidden"></span></button><button class="filter" data-filter="waiting" role="tab" aria-selected="false">待处理 <span id="waitingCount" class="filter-count hidden"></span></button><button class="filter" data-filter="done" role="tab" aria-selected="false">已完成</button><button class="filter" data-filter="archived" role="tab" aria-selected="false">已归档</button></div><div id="archiveFilterBar" class="archive-filter-bar hidden"><select id="archiveGroupFilter" aria-label="归档分组"></select><button type="button" class="button" id="manageArchiveGroups">管理分组</button></div><div class="task-table card"><div class="table-head" aria-hidden="true"><span>任务名称</span><span>仓库</span><span>当前阶段</span><span>状态</span><span>更新时间</span></div><div id="taskRows"></div><div class="empty hidden" id="empty"><div class="empty-icon">⌘</div><h3>从一个开发任务开始</h3><p>选择本地仓库并描述需求，工作台会把任务交给 Codex。</p><button class="button primary" id="emptyNew">创建第一个任务</button></div></div><nav class="task-pagination" aria-label="任务分页"><label for="taskPageSize">每页</label><select id="taskPageSize"><option value="10">10 条</option><option value="20">20 条</option><option value="50">50 条</option><option value="100">100 条</option></select><div id="taskPages" class="task-pages"></div></nav></section>
     <section id="workspacePage" class="hidden"><button class="back-link" id="backToTasks">← 所有任务</button><div id="workspace"></div></section>
   </main>
 </div>
+  <dialog id="archiveTaskDialog" class="archive-dialog" aria-labelledby="archiveTaskTitle">
+    <form id="archiveTaskForm" class="archive-dialog-content">
+      <h2 id="archiveTaskTitle">归档任务</h2>
+      <label for="archiveTargetGroup">归档分组</label>
+      <div class="archive-select-row"><select id="archiveTargetGroup"></select><button type="button" class="button" id="manageArchiveTarget">管理分组</button></div>
+      <p id="archiveTaskError" class="archive-error" role="alert"></p>
+      <div class="modal-actions"><button type="button" class="button" id="cancelArchiveTask">取消</button><button type="submit" class="button primary" id="confirmArchiveTask">确认归档</button></div>
+    </form>
+  </dialog>
+  <dialog id="archiveGroupsDialog" class="archive-dialog" aria-labelledby="archiveGroupsTitle">
+    <div class="archive-dialog-content">
+      <header><h2 id="archiveGroupsTitle">归档分组</h2><div class="archive-group-actions"><button type="button" class="archive-group-icon" id="createRootArchiveGroup" aria-label="新建一级分组" title="新建一级分组">+</button><button type="button" class="icon-button" id="closeArchiveGroups" aria-label="关闭归档分组">×</button></div></header>
+      <div id="archiveGroupList" class="archive-group-list"></div>
+      <form id="archiveGroupForm" class="archive-group-form hidden">
+        <div class="archive-select-row"><input id="archiveGroupName" aria-label="分组名称" placeholder="输入分组名称" maxlength="80" required><button type="submit" class="button primary" id="saveArchiveGroup">保存</button><button type="button" class="button" id="cancelArchiveGroup">取消</button></div>
+      </form>
+      <p id="archiveGroupError" class="archive-error" role="alert"></p>
+    </div>
+  </dialog>
+  <dialog id="settingsDialog" aria-labelledby="settingsTitle">
+    <form method="dialog" class="settings-content">
+      <header><h2 id="settingsTitle">设置</h2><button type="submit" class="icon-button" aria-label="关闭设置">×</button></header>
+      <div class="settings-layout">
+        <nav class="settings-menu" aria-label="设置分类">
+          <button type="button" data-settings-section="themeSettings" aria-controls="themeSettings" aria-current="true">主题切换</button>
+        </nav>
+        <section class="settings-panel" id="themeSettings" aria-labelledby="themeSettingsTitle">
+          <h3 id="themeSettingsTitle">主题切换</h3>
+          <div class="settings-theme-row">
+            <label for="themeSelect">显示模式</label>
+            <div class="settings-theme-slider" data-selection="light">
+              <input id="themeSelect" type="range" min="0" max="1" step="1" value="0" aria-valuetext="浅色模式">
+              <div class="settings-theme-track" aria-hidden="true">
+                <span>☀︎ 浅色模式</span>
+                <span>☾ 深色模式</span>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+      <footer class="settings-footer"><button type="button" class="button primary" id="saveSettings">保存</button></footer>
+    </form>
+  </dialog>
   <dialog id="createDialog"><form method="dialog" id="createForm"><div class="modal-head"><div><div class="eyebrow">新建工作流</div><h2>创建开发任务</h2><p>提供仓库、需求和期望实现方式，工作台会为本任务新建 Codex 会话。</p></div></div><label>本地项目路径 <em>*</em><div class="path-picker-row"><input name="repositoryPath" required placeholder="选择或输入项目目录路径" autocomplete="off"><button type="button" class="button" id="chooseDirectory">选择目录</button></div><small>选择目录后会自动填入本机绝对路径。</small></label><label>需求 <em>*</em><textarea name="requirement" rows="5" required placeholder="说明希望增加或调整什么功能，以及必要的业务约束…"></textarea></label><label>我希望怎么实现需求 <em>*</em><textarea name="implementationApproach" rows="4" required placeholder="例如：尽量复用现有服务层；保持现有 API 兼容；先梳理数据流再确定改动范围…"></textarea><small>Codex 会先基于需求和你的实现偏好进行 Plan 讨论，不会立即修改代码。</small></label><div id="createAttachments" class="attachment-list" aria-label="任务图片"></div><div class="form-error hidden" id="formError"></div><div class="modal-actions"><button class="button" id="cancelCreate" type="button">取消</button><button class="button primary" id="createSubmit" type="submit">创建并开始分析</button></div></form></dialog>
 <dialog id="directoryDialog" class="directory-dialog" aria-labelledby="directoryDialogTitle"><div class="directory-picker"><header class="directory-picker-head"><div><h2 id="directoryDialogTitle">选择项目目录</h2><p>浏览本机目录，选择后自动填写完整路径。</p></div><button type="button" class="icon-button" id="closeDirectoryDialog" aria-label="关闭目录选择器">×</button></header><div class="directory-current-row"><button type="button" class="button" id="directoryUp">上一级</button><div id="directoryCurrent" class="directory-current" aria-live="polite"></div></div><div id="directoryError" class="form-error hidden" role="alert"></div><div id="directoryList" class="directory-list" aria-label="子目录"></div><footer class="directory-picker-actions"><button type="button" class="button" id="cancelDirectory">取消</button><button type="button" class="button primary" id="selectDirectory">选择当前目录</button></footer></div></dialog>
 <dialog id="ultraWarning" class="ultra-warning" aria-labelledby="ultraWarningTitle" aria-describedby="ultraWarningDescription">
