@@ -2,6 +2,22 @@ import { isButtonRequestPending, runButtonRequest, trackRequestButton } from "./
 
 const escapeHTML = (value = "") => String(value).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 
+const gitActionIcons = {
+  fetch: '<path d="M20 7v5h-5M4 17v-5h5M5 9a7.5 7.5 0 0 1 12-4l3 3M4 16l3 3a7.5 7.5 0 0 0 12-4"/>',
+  pull: '<path d="M12 3v12m-4-4 4 4 4-4M5 17v3h14v-3"/>',
+  push: '<path d="M12 15V3M8 7l4-4 4 4M5 17v3h14v-3"/>',
+  create: '<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><path d="M6 7v10m0-2c0-3 3-5 7-5m4-5v6m-3-3h6"/>',
+  stash: '<path d="M12 3v10m-4-4 4 4 4-4M8 13H4v7h16v-7h-4"/>',
+  "apply-stash": '<path d="M12 13V3M8 7l4-4 4 4M8 13H4v7h16v-7h-4"/>',
+};
+
+function gitActionButton(action, label, disabled) {
+  const name = escapeHTML(label);
+  return `<button type="button" class="git-action-icon" data-${action} aria-label="${name}" title="${name}" ${disabled ? "disabled" : ""}>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${gitActionIcons[action]}</svg>
+  </button>`;
+}
+
 export function createGitExplorer({ api, confirm }) {
   const host = document.querySelector("#gitExplorer");
   const toggle = document.querySelector("#toggleGitExplorer");
@@ -96,6 +112,35 @@ export function createGitExplorer({ api, confirm }) {
       const name = event.currentTarget.elements.branch.value.trim();
       if (name) void runButtonRequest(createButton, () => operate("create", name));
     });
+    for (const button of host.querySelectorAll("[data-git-file-action]")) {
+      const operation = button.dataset.gitFileAction;
+      const file = info.files[Number(button.dataset.fileIndex)];
+      trackRequestButton(button, requestKey(`${operation}:${selected}:${file.path}`));
+      button.addEventListener("click", async () => {
+        const version = revision, repository = selected;
+        if (operation === "discard_file") {
+          const selector = `[data-git-file-action="discard_file"][data-file-index="${button.dataset.fileIndex}"]`;
+          if (!await confirm(selector, "退回文件改动？", `将丢弃 ${file.path} 的未暂存改动。未跟踪文件会被删除。`, "退回改动")) return;
+        }
+        if (version === revision && repository === selected) void runButtonRequest(button, () => operate(operation, file.path));
+      });
+    }
+    const discardAllButton = host.querySelector("[data-discard-unstaged]");
+    trackRequestButton(discardAllButton, requestKey("discard_unstaged"));
+    discardAllButton?.addEventListener("click", () => void runButtonRequest(discardAllButton, () => operate("discard_unstaged")));
+    const stashButton = host.querySelector("[data-stash]");
+    trackRequestButton(stashButton, requestKey("stash"));
+    stashButton?.addEventListener("click", () => void runButtonRequest(stashButton, () => operate("stash")));
+    const apply = host.querySelector("[data-apply-stash]");
+    const stashPickerToggle = host.querySelector("[data-show-stashes]");
+    stashPickerToggle?.addEventListener("click", () => {
+      const picker = host.querySelector("#gitStashPicker");
+      picker.hidden = !picker.hidden;
+      stashPickerToggle.setAttribute("aria-expanded", String(!picker.hidden));
+      if (!picker.hidden) picker.querySelector("select").focus();
+    });
+    trackRequestButton(apply, requestKey("apply_stash"));
+    apply?.addEventListener("click", () => void runButtonRequest(apply, () => operate("apply_stash", host.querySelector("#gitStash").value)));
     host.querySelectorAll("[data-file]").forEach((button) => {
       const file = info.files[Number(button.dataset.file)];
       trackRequestButton(button, requestKey(`diff:${selected}:${file.path}`));
@@ -107,21 +152,36 @@ export function createGitExplorer({ api, confirm }) {
     const branch = info.detached ? `分离 HEAD · ${info.branch}` : info.branch;
     const branches = info.branches.map((item) => `<option value="${item.remote ? "remote" : "local"}:${escapeHTML(item.name)}">${item.remote ? "远程 · " : ""}${escapeHTML(item.name)}</option>`).join("");
     let groups = "";
-    for (const [title, predicate] of [
-      ["已暂存", (file) => file.staged],
-      ["工作区改动", (file) => file.unstaged && file.status !== "??"],
+    for (const [title, predicate, staged, worktree] of [
+      ["已暂存", (file) => file.staged, true],
+      ["工作区改动", (file) => file.unstaged && file.status !== "??", false, true],
       ["未跟踪", (file) => file.status === "??"],
     ]) {
       const files = info.files.map((file, index) => ({ file, index })).filter(({ file }) => predicate(file));
-      if (!files.length) continue;
-      groups += `<section class="git-file-group"><h3>${title}<span>${files.length}</span></h3>${files.map(({file,index}) => {
+      if (!files.length && !(worktree && info.files.some((file) => file.unstaged))) continue;
+      const discardAll = worktree ? `<button class="git-discard-unstaged" type="button" data-discard-unstaged title="回退全部未暂存改动，删除未跟踪文件" ${blocked() ? "disabled" : ""}>↶ 全部回退</button>` : "";
+      groups += `<section class="git-file-group"><div class="git-file-group-heading"><h3>${title}<span>${files.length}</span></h3>${discardAll}</div>${files.map(({file,index}) => {
         const segments = file.path.split("/"), name = segments.pop(), dir = segments.join("/");
-        return `<button type="button" class="git-file" data-file="${index}" title="${escapeHTML(file.path)}"><span class="git-file-icon" aria-hidden="true">▤</span><span class="git-file-name">${escapeHTML(name)}${dir ? `<small>${escapeHTML(dir)}</small>` : ""}</span><span class="git-file-status" title="Git 状态">${escapeHTML(file.status.trim())}</span></button>`;
+        const conflict = ["DD", "AU", "UD", "UA", "DU", "AA", "UU"].includes(file.status);
+        const status = file.status === "??" || conflict ? "U" : file.status[staged ? 0 : 1] || file.status.trim();
+        const statusName = ({ U: file.status === "??" ? "未跟踪" : "未合并", A: "新增", M: "已修改", D: "已删除", R: "已重命名", C: "已复制", T: "类型变更" })[status] || "有改动";
+        const action = (name, label, symbol) => `<button type="button" data-git-file-action="${name}" data-file-index="${index}" aria-label="${label}" title="${label}" ${blocked() ? "disabled" : ""}>${symbol}</button>`;
+        return `<div class="git-file-row"><button type="button" class="git-file" data-file="${index}" title="${escapeHTML(file.path)}"><span class="git-file-icon" aria-hidden="true">▤</span><span class="git-file-name">${escapeHTML(name)}${dir ? `<small>${escapeHTML(dir)}</small>` : ""}</span><span class="git-file-status" aria-label="${statusName}" title="${statusName}">${escapeHTML(status)}</span></button>
+          <div class="git-file-actions">${staged ? action("unstage_file", "移出暂存区", "−") : action("stage_file", "添加到暂存区", "+") + action("discard_file", "退回文件", "↶")}</div></div>`;
+
       }).join("")}</section>`;
     }
     return `${info.upstream ? `<div class="git-hint">${escapeHTML(info.upstream)} · ↑${info.ahead} ↓${info.behind}</div>` : '<div class="git-hint">未关联上游分支</div>'}
       <select id="gitBranch" aria-label="切换分支" title="${escapeHTML(branch || "选择分支")}" ${blocked() || info.unborn ? "disabled" : ""}><option value="" selected>${escapeHTML(branch || "选择分支…")}</option>${branches}</select>
-      <div class="git-actions"><button type="button" data-fetch ${blocked() || !info.hasRemote ? "disabled" : ""}>获取远程</button><button type="button" data-pull ${blocked() || !info.upstream ? "disabled" : ""}>拉取</button><button type="button" data-push ${blocked() || !info.upstream || info.ahead < 1 ? "disabled" : ""}>推送${info.ahead > 0 ? ` · ${info.ahead}` : ""}</button><button type="button" data-create ${blocked() || info.unborn ? "disabled" : ""}>新建分支</button></div>
+      <div class="git-actions">
+        ${gitActionButton("fetch", "获取远程", blocked() || !info.hasRemote)}
+        ${gitActionButton("pull", "拉取", blocked() || !info.upstream)}
+        ${gitActionButton("push", info.ahead > 0 ? `推送 ${info.ahead} 个提交` : "推送", blocked() || !info.upstream || info.ahead < 1)}
+        ${gitActionButton("create", "新建分支", blocked() || info.unborn)}
+        ${gitActionButton("stash", "存储当前改动", blocked() || info.unborn || !info.files.length)}
+        ${info.stashes?.length ? `<button type="button" class="git-action-icon" data-show-stashes aria-label="查看存储记录" title="查看存储记录" aria-controls="gitStashPicker" aria-expanded="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${gitActionIcons["apply-stash"]}</svg></button>` : ""}
+      </div>
+      ${info.stashes?.length ? `<div class="git-actions" id="gitStashPicker" hidden><select id="gitStash" aria-label="选择 Git 存储记录">${info.stashes.map((ref, index) => `<option value="${escapeHTML(ref)}">存储 ${index + 1}</option>`).join("")}</select>${gitActionButton("apply-stash", "应用所选存储", blocked())}</div>` : ""}
       <form class="git-create-form ${busy && isButtonRequestPending(requestKey("create")) ? "" : "hidden"}"><label for="gitNewBranch">新分支名称</label><input id="gitNewBranch" name="branch" required placeholder="feature/my-change" autocomplete="off"><button type="submit" ${blocked() ? "disabled" : ""}>创建并切换</button></form>
       ${task.codexActive ? '<div class="git-hint">Codex 执行期间暂停分支操作，文件改动仍可查看。</div>' : ""}
       ${busy ? '<div class="git-notice" role="status">正在执行 Git 操作…</div>' : ""}
