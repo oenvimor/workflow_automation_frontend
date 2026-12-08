@@ -30,8 +30,8 @@ export function createGitExplorer({ api, confirm }) {
   let loading = false, busy = false, error = "", notice = "", limited = false;
   let revision = 0, statusRequest = 0, diffRequest = 0;
   let diffData = null, diffTab = "unstaged";
-  const route = (suffix = "") => `/api/tasks/${encodeURIComponent(task.id)}/git${suffix}`;
-  const query = () => new URLSearchParams({ repository: selected });
+  const route = (suffix = "") => `/api/tasks/git${suffix}`;
+  const query = () => new URLSearchParams({ taskId: task.id, repository: selected });
   const blocked = () => busy || task?.codexActive || task?.status === "archived" || Boolean(task?.archivedAt);
   const requestKey = (action) => `git:${task.id}:${action}`;
 
@@ -194,7 +194,7 @@ export function createGitExplorer({ api, confirm }) {
     const version = ++revision;
     loading = true; error = ""; info = null; render();
     try {
-      const result = await api(route("/repositories"));
+      const result = await api(`${route("/repositories")}?${new URLSearchParams({ taskId: task.id })}`);
       if (version !== revision || !task) return;
       repositories = result.list || []; limited = result.limited;
       const saved = sessionStorage.getItem(`workflow.gitRepository.${task.id}`);
@@ -225,7 +225,7 @@ export function createGitExplorer({ api, confirm }) {
     const version = revision;
     busy = true; error = ""; notice = ""; ++statusRequest; render();
     try {
-      await api(route(), { method: "POST", body: JSON.stringify({ repository: selected, operation, branch }) });
+      await api(route(), { method: "POST", body: JSON.stringify({ taskId: task.id, repository: selected, operation, branch }) });
       if (version === revision) notice = "Git 操作已完成";
     } catch (failure) { if (version === revision) error = failure.message; }
     finally {

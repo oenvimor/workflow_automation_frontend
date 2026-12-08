@@ -104,6 +104,10 @@ document.addEventListener("scroll", (event) => {
   }, 1200));
 }, { capture: true, passive: true });
 
+function taskURL(endpoint, taskId, params = {}) {
+  return `/api/tasks/${endpoint}?${new URLSearchParams({ taskId, ...params })}`;
+}
+
 async function api(path, options = {}) {
   const response = await fetch(path, {
     ...options,
@@ -469,7 +473,7 @@ function conversationImagesHTML(message) {
     ? message.imagePreviews
     : (message.images || []).map((name) => ({
       name: "会话附件",
-      dataURL: `/api/tasks/${encodeURIComponent(state.selected.id)}/conversation/images/${encodeURIComponent(name)}`,
+      dataURL: taskURL("conversation/images", state.selected.id, { image: name }),
     }));
   if (!images.length) return "";
   return `<div class="conversation-images">${images.map((image) => imagePreviewButton(image, true)).join("")}</div>`;
@@ -691,7 +695,7 @@ function stopConversationStream() {
 
 function startConversationStream(taskID) {
   stopConversationStream();
-  const stream = new EventSource(`/api/tasks/${taskID}/conversation/events`);
+  const stream = new EventSource(taskURL("conversation/events", taskID));
   state.conversationStream = stream;
   let pendingRender = 0;
   let recentCommandTimer;
@@ -956,7 +960,7 @@ async function stopCodex() {
   state.stoppingTaskID = taskID;
   updateSendButton();
   try {
-    await api(`/api/tasks/${taskID}/stop`, { method: "POST" });
+    await api("/api/tasks/stop", { method: "POST", body: JSON.stringify({ taskId: taskID }) });
   } catch (error) {
     if (state.selected?.id === taskID) {
       state.stoppingTaskID = null;
@@ -1463,7 +1467,7 @@ async function openTask(id) {
   stopConversationStream();
   state.historyPhase = null;
   try {
-    state.selected = await api(`/api/tasks/${id}`);
+    state.selected = await api(taskURL("detail", id));
     state.attachments = [];
     state.conversation = initialConversation(state.selected);
     state.conversationError = "";
@@ -1483,7 +1487,7 @@ async function readTaskConversation(id) {
   const retryDelays = [750, 1500];
   for (let attempt = 0; ; attempt++) {
     try {
-      return await api(`/api/tasks/${id}/conversation`);
+      return await api(taskURL("conversation", id));
     } catch (error) {
       const transient = error instanceof TypeError || /app-server (?:连接已关闭|已退出)|请求失败 \(50[0234]\)/.test(error.message);
       if (!transient || attempt >= retryDelays.length || state.selected?.id !== id) throw error;
@@ -1805,7 +1809,7 @@ async function refreshSelectedTask(taskID, { manual = false, background = false 
   const previousTask = state.selected;
   if (previousTask?.id !== taskID) return;
   try {
-    const task = await api(`/api/tasks/${taskID}`);
+    const task = await api(taskURL("detail", taskID));
     if (state.selected?.id !== taskID) return;
     if (background && (state.selected !== previousTask || JSON.stringify(task) === JSON.stringify(previousTask))) return;
     const justCompleted = state.selected.phase !== "done" && task.phase === "done";
@@ -2439,7 +2443,7 @@ async function refreshDeploymentLog() {
   }
   view.loading = true;
   try {
-    const response = await fetch(`/api/tasks/${encodeURIComponent(view.taskId)}/deployment-logs/${encodeURIComponent(view.logId)}`, {
+    const response = await fetch(taskURL("deployment-logs", view.taskId, { log: view.logId }), {
       cache: "no-store",
       headers: view.offset ? { Range: `bytes=${view.offset}-` } : {},
     });
@@ -2749,7 +2753,7 @@ function setupSQLMigrationDialog(task, wasOpen) {
     files.replaceChildren();
     feedback.textContent = "正在读取 SQL 文件…";
     try {
-      const result = await api(`/api/tasks/${encodeURIComponent(task.id)}/sql-migration`);
+      const result = await api(taskURL("sql-migration", task.id));
       if (request !== previewRequest || !popup.matches(":popover-open")) return;
       preview = result;
       files.innerHTML = preview.files.map(({ path, content }) => `<section><h3>${escapeHTML(path)}</h3>${codeBlock(`<pre><code>${escapeHTML(content)}</code></pre>`)}</section>`).join("");
@@ -2788,7 +2792,7 @@ function setupSQLMigrationDialog(task, wasOpen) {
     feedback.textContent = message;
     const conversationMessage = appendApprovalMessage(task, body.action ? visibleApprovalMessage(task, body.action) : body.message);
     try {
-      await api(`/api/tasks/${encodeURIComponent(task.id)}/${path}`, { method: "POST", body: JSON.stringify(body) });
+      await api(`/api/tasks/${path}`, { method: "POST", body: JSON.stringify({ ...body, taskId: task.id }) });
       state.sqlMigrationDrafts.delete(task.id);
       if (popup.isConnected && popup.matches(":popover-open")) close();
       await refreshSelectedTask(task.id);
@@ -3433,7 +3437,7 @@ function renderWorkspace({ entering = false } = {}) {
   });
   bindRequestClick($("#releaseSessionLock"), async () => {
     try {
-      await api(`/api/tasks/${task.id}/release-session-lock`, {method:"POST"});
+      await api("/api/tasks/release-session-lock", { method: "POST", body: JSON.stringify({ taskId: task.id }) });
       await refreshSelectedTask(task.id);
     } catch (error) {
       alert(error.message);
@@ -3515,13 +3519,13 @@ async function sendMessage({ revision = false } = {}) {
   updateSendButton();
   try {
     if (approvalID) {
-      await api(`/api/tasks/${taskID}/approvals`, {
+      await api("/api/tasks/approvals", {
         method: "POST",
-        body: JSON.stringify({ action: "request_changes", comment: message, approvalId: approvalID, ...turnPreferences() }),
+        body: JSON.stringify({ taskId: taskID, action: "request_changes", comment: message, approvalId: approvalID, ...turnPreferences() }),
       });
       if (state.selected?.id === taskID) state.approvalDraft = "";
     } else {
-      const sent = await api(`/api/tasks/${taskID}/messages`, { method: "POST", body: JSON.stringify({ message, images: images.map(({ dataURL }) => dataURL), documents: documents.map(({ name, dataURL }) => ({ name, dataURL })), mode, ...turnPreferences() }) });
+      const sent = await api("/api/tasks/messages", { method: "POST", body: JSON.stringify({ taskId: taskID, message, images: images.map(({ dataURL }) => dataURL), documents: documents.map(({ name, dataURL }) => ({ name, dataURL })), mode, ...turnPreferences() }) });
       if (sent?.images?.length) {
         optimisticMessage.images = sent.images;
         delete optimisticMessage.imagePreviews;
@@ -3607,9 +3611,9 @@ async function submitUserInput(form) {
   form.querySelectorAll("input, textarea, button").forEach((element) => { element.disabled = true; });
   form.querySelector("[role=alert]").textContent = "";
   try {
-    await api(`/api/tasks/${taskID}/user-input`, {
+    await api("/api/tasks/user-input", {
       method: "POST",
-      body: JSON.stringify({ requestId: request.requestId, answers }),
+      body: JSON.stringify({ taskId: taskID, requestId: request.requestId, answers }),
     });
   } catch (error) {
     if (state.selected?.id !== taskID || state.pendingUserInput?.requestId !== request.requestId) return;
@@ -3708,9 +3712,10 @@ async function sendApproval(action, conflictComment, releaseStepId, expectedPhas
     renderWorkspace();
   }
   try {
-    await api(`/api/tasks/${taskID}/approvals`, {
+    await api("/api/tasks/approvals", {
       method: "POST",
       body: JSON.stringify({
+        taskId: taskID,
         action,
         comment,
         approvalId: planDecision ? approvalID : undefined,
@@ -3758,9 +3763,9 @@ async function sendRiskDecisions() {
   renderWorkspace();
   const message = appendApprovalMessage(task, visibleApprovalMessage(task, action));
   try {
-    await api(`/api/tasks/${task.id}/approvals`, {
+    await api("/api/tasks/approvals", {
       method: "POST",
-      body: JSON.stringify({ action, riskDecisions, ...turnPreferences() }),
+      body: JSON.stringify({ taskId: task.id, action, riskDecisions, ...turnPreferences() }),
     });
     state.riskDrafts.delete(task.id);
     await refreshSelectedTask(task.id);
@@ -4000,7 +4005,7 @@ async function deleteArchiveGroup(group, button) {
   trackRequestButton(button, `delete-archive-group:${group.id}`);
   await runButtonRequest(button, async () => {
     try {
-      await api(`/api/archive-groups/${encodeURIComponent(group.id)}`, { method: "DELETE" });
+      await api("/api/archive-groups", { method: "DELETE", body: JSON.stringify({ groupId: group.id }) });
       if (removedIDs.has(archiveGroupEdit?.parentId)) archiveGroupForm.classList.add("hidden");
       state.tasks = state.tasks.map((task) => removedIDs.has(task.archiveGroupId) ? { ...task, archiveGroupId: defaultArchiveGroup.id } : task);
       await refreshArchiveGroups();
@@ -4129,7 +4134,7 @@ function renameArchiveGroupInline(group, row) {
     trackRequestButton(button, `rename-archive-group:${group.id}`);
     void runButtonRequest(button, async () => {
       try {
-        await api(`/api/archive-groups/${encodeURIComponent(group.id)}`, { method: "PATCH", body: JSON.stringify({ name }) });
+        await api("/api/archive-groups", { method: "PATCH", body: JSON.stringify({ groupId: group.id, name }) });
         archiveGroupsRevision++;
         state.archiveGroups = state.archiveGroups.map((item) => item.id === group.id ? { ...item, name } : item);
         renderArchiveGroupOptions();
@@ -4226,8 +4231,8 @@ $("#archiveTaskForm").addEventListener("submit", (event) => {
   void runButtonRequest($("#confirmArchiveTask"), async () => {
     try {
       const moving = movingArchivedTask;
-      await api(`/api/tasks/${encodeURIComponent(taskID)}/archive`, {
-        method: moving ? "PATCH" : "POST", body: JSON.stringify({ groupId: archiveTargetGroup }),
+      await api("/api/tasks/archive", {
+        method: moving ? "PATCH" : "POST", body: JSON.stringify({ taskId: taskID, groupId: archiveTargetGroup }),
       });
       if (taskToArchive === taskID && archiveTaskDialog.open) archiveTaskDialog.close();
       if (state.selected?.id === taskID) {
@@ -4265,7 +4270,7 @@ async function toggleArchive() {
   if (!isArchived(task)) return openArchiveTask();
   return runButtonRequest($("#toggleArchive"), async () => {
     try {
-      await api(`/api/tasks/${encodeURIComponent(task.id)}/archive`, { method: "DELETE" });
+      await api("/api/tasks/archive", { method: "DELETE", body: JSON.stringify({ taskId: task.id }) });
       await openTask(task.id);
     } catch (error) {
       alert(error.message);
