@@ -167,7 +167,7 @@ export function createGitExplorer({ api, confirm }) {
         const status = file.status === "??" || conflict ? "U" : file.status[staged ? 0 : 1] || file.status.trim();
         const statusName = ({ U: file.status === "??" ? "未跟踪" : "未合并", A: "新增", M: "已修改", D: "已删除", R: "已重命名", C: "已复制", T: "类型变更" })[status] || "有改动";
         const action = (name, label, symbol) => `<button type="button" data-git-file-action="${name}" data-file-index="${index}" aria-label="${label}" title="${label}" ${blocked() ? "disabled" : ""}>${symbol}</button>`;
-        return `<div class="git-file-row"><button type="button" class="git-file" data-file="${index}" title="${escapeHTML(file.path)}"><span class="git-file-icon" aria-hidden="true">▤</span><span class="git-file-name">${escapeHTML(name)}${dir ? `<small>${escapeHTML(dir)}</small>` : ""}</span><span class="git-file-status" aria-label="${statusName}" title="${statusName}">${escapeHTML(status)}</span></button>
+        return `<div class="git-file-row"><button type="button" class="git-file" data-file="${index}" title="${escapeHTML(file.path)}"><span class="git-file-icon" aria-hidden="true">▤</span><span class="git-file-name">${escapeHTML(name)}${dir ? `<small>${escapeHTML(dir)}</small>` : ""}</span><span class="git-file-status${file.status === "??" || status === "A" ? " is-added" : ""}" aria-label="${statusName}" title="${statusName}">${escapeHTML(status)}</span></button>
           <div class="git-file-actions">${staged ? action("unstage_file", "移出暂存区", "−") : action("stage_file", "添加到暂存区", "+") + action("discard_file", "退回文件", "↶")}</div></div>`;
 
       }).join("")}</section>`;
