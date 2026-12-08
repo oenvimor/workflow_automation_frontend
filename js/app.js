@@ -1,3 +1,4 @@
+import { codeBlock, copyButton } from "./copy.js";
 import { createGitExplorer } from "./git.js";
 import { runButtonRequest, trackRequestButton } from "./request-button.js";
 const $ = (selector) => document.querySelector(selector);
@@ -15,6 +16,7 @@ function updateThemeSelection() {
 themeSelect.addEventListener("input", updateThemeSelection);
 
 const messageImageTypes = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+const messageDocumentExtensions = [".docx", ".xlsx"];
 const defaultArchiveGroup = { id: "default", name: "默认分组" };
 const taskPageSizes = [10, 20, 50, 100];
 const savedTaskPageSize = Number(localStorage.getItem("workflow.taskPageSize"));
@@ -26,8 +28,9 @@ const state = {
   tasks: [], filter: "all", selected: null, conversation: [],
   deploymentDrafts: new Map(), sqlMigrationDrafts: new Map(),
   conversationError: "", draft: "", approvalDraft: "", revisionDrafts: new Map(), riskDrafts: new Map(), deploymentRepairDrafts: new Map(),
+  startingDevelopmentTaskID: null,
   codexModels: [], codexDefaultModel: "", codexModelsLoading: false, selectedModel: localStorage.getItem("workflow.codexModel") || "",
-  conversationStream: null, activeStreamMessage: null, pendingUserInput: null, answeringUserInput: false, sendingMessage: false, attachments: [], attachmentMenuOpen: false,
+  conversationStream: null, activeStreamMessage: null, pendingUserInput: null, answeringUserInput: false, sendingMessage: false, attachments: [],
 };
 const gitExplorer = createGitExplorer({ api, confirm: confirmNearButton });
 function bindRequestClick(button, request, key = button?.id) {
@@ -124,8 +127,27 @@ const stageActionText = {
   sql: "已确认由 Codex 执行测试库 SQL 迁移",
 };
 
+function replyTextWithoutProgress(text, activities = []) {
+  let lines = text.replace(/\r\n/g, "\n").split("\n");
+  for (const { text: progress } of activities) {
+    const block = visibleStreamText(progress || "").trim().replace(/\r\n/g, "\n");
+    if (!block) continue;
+    const parts = block.split("\n").map((line) => line.trim());
+    for (let start = 0; start + parts.length <= lines.length;) {
+      if (parts.every((line, index) => line === lines[start + index].trim())) {
+        lines.splice(start, parts.length);
+      } else {
+        start++;
+      }
+    }
+  }
+  return lines.join("\n").trim();
+}
+
 function conversationText(message) {
   let text = message.role === "codex" ? visibleStreamText(String(message.finalText ?? message.text ?? "")).trim() : String(message.text || "").trim();
+
+  if (message.role === "codex") text = replyTextWithoutProgress(text, message.activities);
 
   if (message.role === "user" && text.startsWith("You are working inside Codex Workflow Workbench.")) {
     const contextMarker = "\nUser request or context:\n";
@@ -174,22 +196,31 @@ function conversationText(message) {
   return text;
 }
 
+function markdownFence(line, openFence) {
+  const match = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+  if (!match) return "";
+  const [, fence, suffix] = match;
+  if (!openFence) return fence;
+  return fence[0] === openFence[0] && fence.length >= openFence.length && !suffix.trim() ? fence : "";
+}
+
 function visibleStreamText(text) {
   const marker = "WORKFLOW_EVENT:";
   let inWorkflowPayload = false;
-  let fenced = false;
+  let openFence = "";
   return text.split("\n").filter((line, index, lines) => {
     const content = line.trimStart();
+    const fence = markdownFence(content, openFence);
+    if (fence) {
+      openFence = openFence ? "" : fence;
+      inWorkflowPayload = false;
+      return true;
+    }
+    if (openFence) return true;
     if (content.startsWith(marker)) {
       inWorkflowPayload = true;
       return false;
     }
-    if (/^```/.test(content)) {
-      fenced = !fenced;
-      inWorkflowPayload = false;
-      return true;
-    }
-    if (fenced && !inWorkflowPayload) return true;
     const fragment = /^(?:\/?[\w./-]+","(?:summary|purpose)"\s*:|[",{}\[\]\s]*"(?:type|summary|revisedPlan|implementation|changes|file|checks|risks|apiChange|sqlMigration)"\s*:)/.test(content);
     if (fragment || /^(?:.*["}\]],?)?\s*"(?:limitations|reviewFocus|newFunctions|repositories)"\s*:/.test(content)) return false;
     if (inWorkflowPayload && /^(?:[{}\[\],"]|$)/.test(content)) return false;
@@ -216,6 +247,10 @@ document.addEventListener("toggle", (event) => {
   if (details.open) expandedExecutionCommands.add(key);
   else expandedExecutionCommands.delete(key);
 }, true);
+
+function isExecutionCommand(step) {
+  return step.kind === "commandExecution" || (!step.kind && Boolean(step.command));
+}
 
 function executionStepKind(step) {
   return step.readPaths?.length ? "read" : step.kind || (step.command ? "commandExecution" : step.label?.startsWith("调用工具") ? "mcpToolCall" : "");
@@ -249,7 +284,7 @@ function executionStepHTML(step, groupKey, live = false) {
   const completed = step.status === "completed" || step.status === "success";
   const statusClass = failed ? "failed" : completed ? "completed" : "other";
   const statusLabel = running ? "正在执行" : failed ? "失败" : completed ? "成功" : "未完成";
-  const sweeping = running && step.command && !step.readPaths?.length;
+  const sweeping = running;
   const fields = [
     ["命令", step.command],
     ["调用参数", step.arguments],
@@ -258,11 +293,13 @@ function executionStepHTML(step, groupKey, live = false) {
     ["退出码", step.exitCode == null ? "" : String(step.exitCode)],
   ].filter(([, value]) => value);
   const details = fields.length
-    ? fields.map(([label, value]) => `<div class="execution-step-field"><span>${label}</span><pre class="execution-command-card">${escapeHTML(value)}</pre></div>`).join("")
+    ? fields.map(([label, value]) => `<div class="execution-step-field"><span>${label}</span>${codeBlock(`<pre class="execution-command-card"><code>${escapeHTML(value)}</code></pre>`)}</div>`).join("")
     : `<div class="execution-step-field">${fileChangeLabelHTML(step.label) || escapeHTML(step.label)}</div>`;
-  const summary = escapeHTML(executionStepLabel(step));
+  const summary = escapeHTML(running && isExecutionCommand(step)
+    ? `正在执行 ${step.command?.trim().replace(/\r?\n/g, " ") || step.label || "命令"}`
+    : executionStepLabel(step));
   return `<details class="execution-command-step${live ? " codex-live-step" : ""}" data-execution-commands="${escapeHTML(key)}" ${expandedExecutionCommands.has(key) ? "open" : ""}>
-    <summary><span class="execution-step-icon ${statusClass}" role="img" aria-label="${statusLabel}">${executionStepIcon(step)}</span><span${sweeping ? ' class="sweeping"' : ""} title="${summary}">${summary}</span></summary>
+    <summary><span class="execution-step-icon ${statusClass}" role="img" aria-label="${statusLabel}">${executionStepIcon(step)}</span><span${sweeping ? ` class="sweeping" style="animation-delay:-${Date.now() % 1700}ms"` : ""} title="${summary}">${summary}</span></summary>
     ${details}
   </details>`;
 }
@@ -297,7 +334,7 @@ function executionActivityHTML(steps, activities, key, activeStep) {
   const byID = new Map(steps.map((step) => [step.id, step]));
   const entries = [];
   const addStep = (step) => {
-    if (step === activeStep) return;
+    if (step.id === activeStep?.id) return;
     const label = labels[executionStepKind(step)] || "执行记录";
     const previous = entries.at(-1);
     if (previous?.label === label) previous.steps.push(step);
@@ -331,13 +368,11 @@ function executionCommandsHTML(message, live = false) {
   const key = `${state.selected?.id}:${steps[0]?.id || started || message.turnId || message.createdAt}`;
 
   if (live) {
-    const latest = activities.at(-1);
-    const step = latest ? steps.find(({ id }) => id === latest.stepId) : steps.at(-1);
-    const activeStep = step?.status === "running" ? step : undefined;
+    const runningSteps = (message.liveSteps || steps).filter((step) => step.status === "running");
+    const activeStep = runningSteps.findLast(isExecutionCommand) || runningSteps.at(-1);
     const history = executionActivityHTML(steps, activities, key, activeStep);
     if (activeStep) return history + executionStepHTML(activeStep, key, true);
-    if (!message.commentaryDone && progressTextHTML(latest?.text)) return history;
-    return history + thinkingHTML(message.activity);
+    return message.reconnect || state.pendingUserInput ? history : history + thinkingHTML(message.activity);
   }
 
   if (message.streaming || (!steps.length && !activities.length && elapsed == null)) return "";
@@ -369,33 +404,45 @@ function imagePreviewButton(image, lazy = false) {
   </button>`;
 }
 
-function attachmentChip(image, index) {
-  return `<span class="attachment-chip"><button type="button" class="attachment-remove" data-remove-attachment="${index}" aria-label="移除图片" title="移除图片">×</button>${imagePreviewButton(image)}</span>`;
+function documentChip(name) {
+  return `<span class="document-chip" title="${escapeHTML(name)}">${escapeHTML(name)}</span>`;
 }
 
-async function readAttachmentImages(files, existingCount) {
+function attachmentChip(attachment, index) {
+  return `<span class="attachment-chip"><button type="button" class="attachment-remove" data-remove-attachment="${index}" aria-label="移除附件" title="移除附件">×</button>${attachment.document ? documentChip(attachment.name) : imagePreviewButton(attachment)}</span>`;
+}
+
+async function readAttachments(files, existingCount, allowDocuments = false) {
   if (!files.length) return [];
   if (existingCount() + files.length > 4) {
-    alert("每条消息最多添加 4 张图片");
+    alert("每条消息最多添加 4 个附件");
     return [];
   }
-  if (files.some((file) => !messageImageTypes.includes(file.type) || file.size > 5 * 1024 * 1024)) {
-    alert("请选择不超过 5 MB 的 PNG、JPEG、GIF 或 WebP 图片");
+  const isDocument = (file) => allowDocuments && messageDocumentExtensions.some((extension) => file.name.toLowerCase().endsWith(extension));
+  if (files.some((file) => (!isDocument(file) && !messageImageTypes.includes(file.type)) || file.size > 5 * 1024 * 1024)) {
+    alert(allowDocuments
+      ? "请选择不超过 5 MB 的图片、Word (.docx) 或 Excel (.xlsx) 文件"
+      : "请选择不超过 5 MB 的 PNG、JPEG、GIF 或 WebP 图片");
     return [];
   }
   try {
-    const images = await Promise.all(files.map((file) => new Promise((resolve, reject) => {
+    const attachments = await Promise.all(files.map((file) => new Promise((resolve, reject) => {
       const reader = new FileReader();
-      reader.onload = () => resolve({ name: file.name, dataURL: reader.result });
+      reader.onload = () => resolve({ name: file.name, dataURL: reader.result, document: isDocument(file) });
       reader.onerror = reject;
       reader.readAsDataURL(file);
     })));
-    if (existingCount() + images.length <= 4) return images;
-    alert("每条消息最多添加 4 张图片");
+    if (existingCount() + attachments.length <= 4) return attachments;
+    alert("每条消息最多添加 4 个附件");
   } catch {
-    alert("无法读取图片");
+    alert("无法读取附件");
   }
   return [];
+}
+
+function conversationDocumentsHTML(message) {
+  return message.documents?.length
+    ? `<div class="conversation-images">${message.documents.map(documentChip).join("")}</div>` : "";
 }
 
 function pasteAttachmentImages(event, addImages) {
@@ -420,7 +467,6 @@ function conversationImagesHTML(message) {
 const messageTimeFormat = new Intl.DateTimeFormat("zh-CN", {
   year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
 });
-const copyMessageIcon = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true"><rect x="2" y="5" width="9" height="9" rx="1.8"/><path d="M5 5V3.8A1.8 1.8 0 0 1 6.8 2h5.4A1.8 1.8 0 0 1 14 3.8v5.4A1.8 1.8 0 0 1 12.2 11H11"/></svg>';
 
 function conversationFooterHTML(message, text) {
   if (message.streaming || (message.role === "codex" && !text && !message.images?.length && !message.imagePreviews?.length)) return "";
@@ -428,7 +474,7 @@ function conversationFooterHTML(message, text) {
   const time = stamp && !Number.isNaN(stamp.getTime())
     ? `<time datetime="${stamp.toISOString()}">${messageTimeFormat.format(stamp)}</time>`
     : '<span>时间未记录</span>';
-  return `<div class="conversation-meta">${time}${text ? `<button type="button" class="copy-message" aria-label="复制消息文本" title="复制消息文本">${copyMessageIcon}</button>` : ""}</div>`;
+  return `<div class="conversation-meta"${text ? ` data-copy-text="${escapeHTML(text)}"` : ""}>${time}${text ? copyButton("复制消息文本", "copy-message") : ""}</div>`;
 }
 
 function conversationHTML(conversation = state.conversation, historical = false) {
@@ -450,15 +496,15 @@ function conversationHTML(conversation = state.conversation, historical = false)
   for (const item of messages) {
     const { message, text } = item;
     if (message.role === "system" && text === "工作台自动续跑开发") continue;
-    if (!text && !message.streaming && !message.steps?.length && !message.images?.length && !message.imagePreviews?.length) continue;
+    if (!text && !message.streaming && !message.steps?.length && !message.images?.length && !message.imagePreviews?.length && !message.documents?.length && !message.activities?.length && message.elapsedSeconds == null) continue;
     const previous = grouped.at(-1);
     if (message.role === "codex" && previous?.message.role === "codex") {
       const parts = text.startsWith(previous.text) ? text : previous.text.endsWith(text) ? previous.text : [previous.text, text].filter(Boolean).join("\n\n");
       const steps = new Map([...(previous.message.steps || []), ...(message.steps || [])].map((step) => [step.id, step]));
-      previous.text = parts;
+      previous.text = replyTextWithoutProgress(parts, [...(previous.message.activities || []), ...(message.activities || [])]);
       const prior = previous.message;
       previous.message = {
-        ...message, steps: [...steps.values()],
+        ...message, steps: [...steps.values()], liveSteps: message.steps || [],
         activities: [...(prior.activities || []), ...(message.activities || [])],
         elapsedSeconds: message.streaming || (prior.elapsedSeconds == null && message.elapsedSeconds == null)
           ? undefined : (prior.elapsedSeconds ?? 0) + (message.elapsedSeconds ?? 0),
@@ -468,11 +514,11 @@ function conversationHTML(conversation = state.conversation, historical = false)
     }
   }
   const replies = grouped
-    .filter(({ message, text }) => text || message.images?.length || message.imagePreviews?.length || message.streaming || message.steps?.length || message.activities?.length || message.elapsedSeconds != null)
+    .filter(({ message, text }) => text || message.images?.length || message.imagePreviews?.length || message.documents?.length || message.streaming || message.steps?.length || message.activities?.length || message.elapsedSeconds != null)
     .map(({ message, text }) => message.role === "system" ? `<div class="conversation-notice" role="status">${escapeHTML(text)}</div>` : `<div class="conversation-entry ${message.role === "user" ? "user" : "codex"}">
-    ${message.role === "codex" ? reconnectHTML(message.reconnect) + executionCommandsHTML(message, message.streaming && !message.finalAnswer) : ""}
+    ${message.role === "codex" ? reconnectHTML(message.reconnect) + executionCommandsHTML(message, message.streaming) : ""}
     <div class="conversation-message ${message.role === "user" ? "user" : "codex"}">
-      ${text && (!message.streaming || message.finalAnswer) ? `<div class="conversation-text">${renderMarkdown(text)}</div>` : ""}${conversationImagesHTML(message)}
+      ${text && (!message.streaming || message.finalAnswer) ? `<div class="conversation-text">${renderMarkdown(text)}</div>` : ""}${conversationImagesHTML(message)}${conversationDocumentsHTML(message)}
     </div>${conversationFooterHTML(message, text)}
   </div>`).join("");
   return historical ? replies : replies + userInputHTML();
@@ -522,7 +568,7 @@ function recoverablePlanReply(task) {
 function planReviewHTML() {
   const task = state.selected;
   if (!task || displayPhase(task.phase) !== "plan" || isArchived(task) || selectedWorkMode(task) !== "plan") return "";
-  if (state.sendingMessage || isCodexActive()) return "";
+  if (state.startingDevelopmentTaskID === task.id || state.sendingMessage || isCodexActive()) return "";
   if (deferredPlanApproval(task)) return "";
   if (!task.approval && !recoverablePlanReply(task)) return "";
   const disabled = state.submittingApproval === task.id ? "disabled" : "";
@@ -547,25 +593,6 @@ function userInputHTML() {
       ${(question.options || []).length === 0 && !question.isOther ? `<textarea data-free-answer="${index}" rows="2" placeholder="填写答案" ${state.answeringUserInput ? "disabled" : ""}></textarea>` : ""}
     </fieldset>`).join("")}
     <div class="user-input-actions"><span class="user-input-error" role="alert"></span><button type="submit" class="button primary" ${state.answeringUserInput ? "disabled" : ""}>${state.answeringUserInput ? "正在提交…" : "提交选择"}</button></div></form>`;
-}
-
-function bindConversationCopy(list) {
-  list.querySelectorAll(".copy-message").forEach((button) => {
-    button.addEventListener("click", async () => {
-      const text = button.closest(".conversation-entry").querySelector(".conversation-text").innerText;
-      try {
-        await navigator.clipboard.writeText(text);
-        button.dataset.feedback = "已复制";
-      } catch {
-        button.dataset.feedback = "复制失败";
-      }
-      button.setAttribute("aria-label", button.dataset.feedback);
-      window.setTimeout(() => {
-        delete button.dataset.feedback;
-        button.setAttribute("aria-label", "复制消息文本");
-      }, 1500);
-    });
-  });
 }
 
 function renderConversation(forceBottom = false, restoredTop = null) {
@@ -599,7 +626,6 @@ function renderConversation(forceBottom = false, restoredTop = null) {
     if (state.codexRestarting) list.insertAdjacentHTML("beforeend", thinkingHTML("正在恢复会话"));
     else if (state.sendingMessage) list.insertAdjacentHTML("beforeend", thinkingHTML());
   }
-  bindConversationCopy(list);
   list.insertAdjacentHTML("beforeend", planReviewHTML());
   const approvalComment = list.querySelector("#approvalComment");
   approvalComment?.addEventListener("input", () => {
@@ -876,7 +902,7 @@ function updateSendButton() {
     button.title = state.codexRestarting ? "正在恢复 Codex 会话，消息已提交" : "消息已提交，正在等待 Codex 开始处理";
     return;
   }
-  if (active && !$("#messageInput")?.value.trim()) {
+  if (active && !$("#messageInput")?.value.trim() && !state.attachments.length) {
     button.disabled = state.stoppingTaskID === state.selected?.id;
     button.innerHTML = '<span class="stop-icon" aria-hidden="true"></span>';
     button.setAttribute("aria-label", button.disabled ? "正在终止 Codex" : "终止 Codex 执行");
@@ -937,7 +963,7 @@ function reconcileSteeringMessages(taskID, conversation) {
 }
 
 function userMessageKey(message) {
-  return JSON.stringify([conversationText(message), (message.imagePreviews || message.images || []).length]);
+  return JSON.stringify([conversationText(message), (message.imagePreviews || message.images || []).length, message.documents || []]);
 }
 
 function stageUserMessage(taskID, message) {
@@ -979,12 +1005,13 @@ function textAfterSteering(text, message) {
   return prior && clean.startsWith(prior) ? clean.slice(prior.length).trimStart() : clean;
 }
 
-function appendUserMessage(text, imagePreviews = []) {
+function appendUserMessage(text, imagePreviews = [], documents = []) {
   const message = {
     role: "user",
     createdAt: new Date().toISOString(),
     text,
     imagePreviews,
+    documents,
   };
   state.conversation.push(message);
   renderConversation(!$('#workspace[data-phase="release"] .conversation-panel.is-collapsed'));
@@ -1039,7 +1066,7 @@ function renderMarkdown(value, { hideResultHeadings = false, hidePlanTitle = fal
   let list = [];
   let listType = "";
   let code = [];
-  let inCode = false;
+  let openFence = "";
   let seenPlanHeading = false;
 
   const flushParagraph = () => {
@@ -1054,17 +1081,18 @@ function renderMarkdown(value, { hideResultHeadings = false, hidePlanTitle = fal
 
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index];
-    if (/^\s*```/.test(line)) {
+    const fence = markdownFence(line, openFence);
+    if (fence) {
       flushParagraph();
       flushList();
-      if (inCode) {
-        blocks.push(`<pre><code>${escapeHTML(code.join("\n"))}</code></pre>`);
+      if (openFence) {
+        blocks.push(codeBlock(`<pre><code>${escapeHTML(code.join("\n"))}</code></pre>`));
         code = [];
       }
-      inCode = !inCode;
+      openFence = openFence ? "" : fence;
       continue;
     }
-    if (inCode) {
+    if (openFence) {
       code.push(line);
       continue;
     }
@@ -1125,7 +1153,7 @@ function renderMarkdown(value, { hideResultHeadings = false, hidePlanTitle = fal
   }
   flushParagraph();
   flushList();
-  if (inCode) blocks.push(`<pre><code>${escapeHTML(code.join("\n"))}</code></pre>`);
+  if (openFence) blocks.push(codeBlock(`<pre><code>${escapeHTML(code.join("\n"))}</code></pre>`));
   return blocks.join("");
 }
 
@@ -1396,7 +1424,6 @@ async function openTask(id) {
   try {
     state.selected = await api(`/api/tasks/${id}`);
     state.attachments = [];
-    state.attachmentMenuOpen = false;
     state.conversation = initialConversation(state.selected);
     state.conversationError = "";
     state.conversationLoading = true;
@@ -1697,6 +1724,42 @@ function showTaskWorkspace() {
   $("#pageTitle").textContent = "任务工作区";
 }
 
+function celebrateTaskCompletion() {
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const firework = document.createElement("div");
+  firework.className = "completion-firework";
+  firework.setAttribute("aria-hidden", "true");
+  const colors = ["#f9a7c5", "#ffd0b5", "#ffe6a1", "#b6e7a9", "#9ee9d8", "#a8ddfa", "#cbb8fa", "#f5b6eb"];
+  const bursts = [
+    { x: "50%", y: "36%", delay: 0, count: 52 },
+    { x: "38%", y: "46%", delay: 180, count: 40 },
+    { x: "62%", y: "42%", delay: 360, count: 44 },
+  ];
+  for (const [burstIndex, { x, y, delay, count }] of bursts.entries()) {
+    const burst = document.createElement("div");
+    burst.className = "completion-firework-burst";
+    burst.style.setProperty("--burst-x", x);
+    burst.style.setProperty("--burst-y", y);
+    burst.style.setProperty("--burst-delay", `${delay}ms`);
+    burst.innerHTML = '<span class="completion-firework-rocket"></span>';
+    for (let index = 0; index < count; index++) {
+      const spark = document.createElement("span");
+      const angle = (index / count) * Math.PI * 2;
+      const distance = 40 + Math.random() * 105;
+      spark.className = "completion-firework-spark";
+      spark.style.setProperty("--spark-x", `${Math.cos(angle) * distance}px`);
+      spark.style.setProperty("--spark-y", `${Math.sin(angle) * distance}px`);
+      spark.style.setProperty("--spark-color", colors[(index + burstIndex * 3) % colors.length]);
+      spark.style.setProperty("--spark-size", `${4 + Math.random() * 4}px`);
+      spark.style.setProperty("--spark-duration", `${1250 + Math.random() * 520}ms`);
+      burst.append(spark);
+    }
+    firework.append(burst);
+  }
+  document.body.append(firework);
+  window.setTimeout(() => firework.remove(), 2800);
+}
+
 async function refreshSelectedTask(taskID, { manual = false, background = false } = {}) {
   const previousTask = state.selected;
   if (previousTask?.id !== taskID) return;
@@ -1704,6 +1767,7 @@ async function refreshSelectedTask(taskID, { manual = false, background = false 
     const task = await api(`/api/tasks/${taskID}`);
     if (state.selected?.id !== taskID) return;
     if (background && (state.selected !== previousTask || JSON.stringify(task) === JSON.stringify(previousTask))) return;
+    const justCompleted = state.selected.phase !== "done" && task.phase === "done";
     state.selected = task;
     if (background) {
       const { events, updatedAt, ...taskDetails } = task;
@@ -1714,6 +1778,7 @@ async function refreshSelectedTask(taskID, { manual = false, background = false 
       }
     }
     renderWorkspace();
+    if (justCompleted) celebrateTaskCompletion();
   } catch (error) {
     if (manual) throw error;
     // The task view remains usable if a single refresh fails.
@@ -1738,12 +1803,6 @@ function fastModeDescription(tier) {
   const multiplier = tier?.description?.match(/\b(\d+(?:\.\d+)?)\s*[x×]\s*speed\b/i)?.[1];
   return multiplier ? `当前模型标注约 ${multiplier} 倍生成速度，用量会增加。` : "更快生成回复，用量会增加。";
 }
-
-document.addEventListener("click", (event) => {
-  if (!state.attachmentMenuOpen || event.target.closest(".composer-add-wrap, #fileInput")) return;
-  state.attachmentMenuOpen = false;
-  if (state.selected) renderWorkspace();
-});
 
 function confirmNearButton(selector, title, description, confirmLabel) {
   return new Promise((resolve) => {
@@ -2647,7 +2706,7 @@ function setupSQLMigrationDialog(task, wasOpen) {
       const result = await api(`/api/tasks/${encodeURIComponent(task.id)}/sql-migration`);
       if (request !== previewRequest || !popup.matches(":popover-open")) return;
       preview = result;
-      files.innerHTML = preview.files.map(({ path, content }) => `<section><h3>${escapeHTML(path)}</h3><pre><code>${escapeHTML(content)}</code></pre></section>`).join("");
+      files.innerHTML = preview.files.map(({ path, content }) => `<section><h3>${escapeHTML(path)}</h3>${codeBlock(`<pre><code>${escapeHTML(content)}</code></pre>`)}</section>`).join("");
       feedback.textContent = "";
     } catch (error) {
       if (request === previewRequest) feedback.textContent = error.message;
@@ -2745,16 +2804,60 @@ function stageResultHTML(task, phase) {
   return content || '<p>此阶段没有留存结果。</p>';
 }
 
+function completedTaskSummaryHTML(task) {
+  const result = task.result || {};
+  const report = result.report || {};
+  const development = result.developmentReviewResult || report;
+  const review = result.codeReviewResult || {};
+  const risks = result.risks ?? report.risks ?? review.risks;
+  const skipped = new Set(result.skippedPhases || report.skippedPhases || []);
+  if (result.deploymentRepairReviewSkipped) {
+    skipped.add("code_review");
+    skipped.add("risk_review");
+  }
+  if (result.releaseStatus === "skipped") skipped.add("release");
+  const brief = (value) => {
+    const text = String(value || "").replace(/\s+/g, " ").trim();
+    return text.length > 110 ? `${text.slice(0, 110)}…` : text;
+  };
+  const releaseStatuses = { success: "完成", skipped: "跳过", failed: "失败" };
+  const release = savedReleaseSteps(task)
+    .filter((step) => releaseStatuses[step.status] && (step.name || step.id))
+    .map((step) => `${step.name || step.id}（${releaseStatuses[step.status]}）`).join("、");
+  const riskSummary = risks?.length ? [
+    [risks.filter((risk) => risk.status === "fixed").length, "已整改"],
+    [risks.filter((risk) => risk.status === "accepted").length, "已接受"],
+    [risks.filter(isPendingRisk).length, "未记录最终处置"],
+  ].filter(([count]) => count).map(([count, label]) => `${count} 项${label}`).join("，")
+    : Array.isArray(risks) ? "未记录需处置的风险。" : "";
+  const finalRiskReview = result.reviewSummary || report.reviewSummary;
+  const summaries = [
+    ["plan", brief(result.approvedPlanSummary) || ((result.initialApprovedPlan || result.approvedPlan || report.approvedPlan) ? "已确定开发方案。" : "")],
+    ["development", brief(development.developmentSummary || result.developmentSummary) ||
+      (development.changes?.length ? `记录了 ${development.changes.length} 项改动。` : "")],
+    ["dev_review", result.developmentReviewResult ? "开发结果已验收。" : ""],
+    ["code_review", brief(review.summary || result.reviewSummary || report.reviewSummary)],
+    ["risk_review", [finalRiskReview !== review.summary && brief(finalRiskReview), riskSummary].filter(Boolean).join(" ")],
+    ["release", release || (result.releaseStatus === "success" ? "发布流程已完成。" : "")],
+  ];
+  return `<dl class="completed-task-summary">${summaries.map(([phase, text]) => `<div>
+    <dt>${phaseLabels[phase]}</dt><dd>${escapeHTML(skipped.has(phase) ? "已跳过。" : text || "没有留存结果。")}</dd>
+  </div>`).join("")}</dl>`;
+}
+
 function completedResultCardsHTML(task, releaseDetailsOpen) {
   const results = [
-    ["plan", "Plan 最终方案"],
-    ["development", "开发结果"],
     ["risk_review", "CR 风险审核结果"],
+    ["development", "开发结果"],
+    ["plan", "Plan 最终方案"],
   ];
-  return results.map(([phase, title]) => `<details class="workspace-panel completed-result-card" data-workspace-card="${phase}">
+  return `<details class="workspace-panel completed-result-card" data-workspace-card="summary">
+    <summary class="panel-title">任务总结</summary>
+    <div class="panel-body">${completedTaskSummaryHTML(task)}</div>
+  </details>` + renderReleasePanel(task, releaseDetailsOpen) + results.map(([phase, title]) => `<details class="workspace-panel completed-result-card" data-workspace-card="${phase}">
     <summary class="panel-title">${title}</summary>
     <div class="panel-body result-summary">${stageResultHTML(task, phase)}</div>
-  </details>`).join("") + renderReleasePanel(task, releaseDetailsOpen);
+  </details>`).join("");
 }
 
 function selectWorkspaceCard(center, key = "") {
@@ -2818,7 +2921,6 @@ function renderHistoricalConversation() {
   list.innerHTML = conversationHTML(historicalConversation(state.historyPhase), true) ||
     `<p class="task-sub">${state.conversationLoading ? "正在读取会话…" : "此阶段没有留存会话。"}</p>`;
   list.scrollTop = top;
-  bindConversationCopy(list);
 }
 
 function renderHistoricalWorkspace(task, phase) {
@@ -2965,7 +3067,7 @@ function renderWorkspace({ entering = false } = {}) {
         ? `<button type="button" class="button primary result-accept ${riskSubmit.alignLeft ? "risk-fix-button" : ""}" id="submitRiskDecisions" ${riskControlsDisabled || !riskSubmit.enabled ? "disabled" : ""}>${riskSubmit.label}</button>`
         : `<button type="button" class="button primary result-accept" data-approval="confirm" ${riskControlsDisabled ? "disabled" : ""}>确认风险并开始发布</button>`}
     </div>` : ""}
-    ${task.result?.report ? `<details><summary>完整执行报告</summary><pre>${escapeHTML(JSON.stringify(task.result.report, null, 2))}</pre></details>` : ""}
+    ${task.result?.report ? `<details><summary>完整执行报告</summary>${codeBlock(`<pre><code>${escapeHTML(JSON.stringify(task.result.report, null, 2))}</code></pre>`)}</details>` : ""}
     ${!inRiskReview && currentPlan ? (task.result?.deploymentRepairPendingReview
       ? `<div class="conversation-text">${renderMarkdown(currentPlan, { hideResultHeadings: true, hidePlanTitle: true })}</div>`
       : `<details class="result-original-plan" ${currentPlanOpen ? "open" : ""}><summary>当前方案</summary><div class="conversation-text">${renderMarkdown(currentPlan, { hideResultHeadings: true, hidePlanTitle: true })}</div></details>`) : ""}
@@ -2986,8 +3088,11 @@ function renderWorkspace({ entering = false } = {}) {
       (task.status === "waiting_user" || isArchived(task)));
   const cardGroup = completed ? "completed" : resultVisible ? (inRelease ? "release" : "result") : "conversation";
   const sameCardGroup = sameWorkspace && previousCenter.dataset.phase === workspacePhase && previousCenter.dataset.cardGroup === cardGroup;
-  const activeCardKey = sameCardGroup ? previousCenter.dataset.activeCard : cardGroup === "conversation" ? "conversation" : "";
-  const activeCardScroll = sameCardGroup && activeCardKey
+  const resultReady = resultVisible && !phaseBusy;
+  const resultJustReady = resultReady && sameCardGroup && previousCenter.dataset.resultReady === "false";
+  const defaultCard = completed ? "summary" : cardGroup;
+  const activeCardKey = sameCardGroup && !resultJustReady ? previousCenter.dataset.activeCard : defaultCard;
+  const activeCardScroll = sameCardGroup && activeCardKey && activeCardKey === previousCenter.dataset.activeCard
     ? previousCenter.querySelector("[data-workspace-card]:not([hidden])")?.scrollTop || 0 : 0;
   const phaseActions = canControlPhase ? `
     ${phaseRetry ? `<button type="button" class="button primary" id="retryPhase" ${phaseBusy ? "disabled" : ""}>重试当前阶段</button>` : ""}
@@ -2999,7 +3104,7 @@ function renderWorkspace({ entering = false } = {}) {
         ${state.conversationError ? `<div class="form-error">无法从 Codex 读取会话：${escapeHTML(state.conversationError)}</div>` : '<div class="task-sub">会话中暂无消息</div>'}
       </div>${sqlDialog}</section>
       <div class="composer"><div class="attachment-list">${state.attachments.map(attachmentChip).join("")}</div><textarea id="messageInput" required placeholder="${messagePlaceholder}" ${gated ? "disabled" : ""}>${escapeHTML(state.draft)}</textarea>
-      <div class="composer-settings"><div class="composer-add-wrap"><button type="button" class="composer-plus" id="toggleAttachmentMenu" aria-label="更多选项" ${gated ? "disabled" : ""}>＋</button>${state.attachmentMenuOpen ? '<div class="attachment-menu"><button type="button" id="chooseImage">选择图片</button></div>' : ""}</div><input id="fileInput" type="file" accept="${messageImageTypes.join(",")}" multiple hidden>${accessControl}${modeControl}<span class="composer-separator"></span>${modelPicker}<button type="button" id="toggleSpeed" class="speed-button ${fastActive ? "active" : ""}" aria-pressed="${fastActive}" title="${fastTier ? `${fastModeDescription(fastTier)}下一轮生效。` : "当前模型不支持快速模式"}" ${!canConfigureCodex || state.codexModelsLoading || !fastTier ? "disabled" : ""}><span aria-hidden="true">${fastActive ? "⚡" : "◷"}</span><span>${fastActive ? "快速" : "普通"}</span></button><button class="button primary" id="sendMessage" aria-label="发送消息" ${gated ? "disabled" : ""}>↑</button></div></div>
+      <div class="composer-settings"><button type="button" class="composer-plus" id="chooseAttachments" aria-label="上传文件" title="添加图片或文档" ${gated ? "disabled" : ""}>＋</button><input id="fileInput" type="file" accept="${[...messageImageTypes, ...messageDocumentExtensions].join(",")}" multiple hidden>${accessControl}${modeControl}<span class="composer-separator"></span>${modelPicker}<button type="button" id="toggleSpeed" class="speed-button ${fastActive ? "active" : ""}" aria-pressed="${fastActive}" title="${fastTier ? `${fastModeDescription(fastTier)}下一轮生效。` : "当前模型不支持快速模式"}" ${!canConfigureCodex || state.codexModelsLoading || !fastTier ? "disabled" : ""}><span aria-hidden="true">${fastActive ? "⚡" : "◷"}</span><span>${fastActive ? "快速" : "普通"}</span></button><button class="button primary" id="sendMessage" aria-label="发送消息" ${gated ? "disabled" : ""}>↑</button></div></div>
     </div><aside class="workspace-details" id="workspaceDetails"><section class="workspace-panel event-side-card"><div class="panel-title event-panel-title"><span>运行事件</span><time></time></div><div class="panel-body timeline event-scrollbox"></div></section></aside></div>`;
 
   renderConversationUsageNotice();
@@ -3046,6 +3151,7 @@ function renderWorkspace({ entering = false } = {}) {
   const center = document.createElement("div");
   center.className = "workspace-center card-workspace";
   center.dataset.cardGroup = cardGroup;
+  center.dataset.resultReady = String(resultReady);
   center.dataset.taskId = task.id;
   center.dataset.phase = workspacePhase;
   const grid = workspace.querySelector(".workspace-grid");
@@ -3118,23 +3224,21 @@ function renderWorkspace({ entering = false } = {}) {
     button.innerHTML = `<span aria-hidden="true">${active ? "⚡" : "◷"}</span><span>${active ? "快速" : "普通"}</span>`;
   });
   const sendButton = $("#sendMessage");
-  bindRequestClick(sendButton, () => isCodexActive() && !$("#messageInput")?.value.trim() ? stopCodex() : sendMessage(), `${task.id}:send-message`);
-  $("#toggleAttachmentMenu")?.addEventListener("click", () => { state.attachmentMenuOpen = !state.attachmentMenuOpen; renderWorkspace(); });
-  $("#chooseImage")?.addEventListener("click", () => $("#fileInput")?.click());
-  const addMessageImages = async (files) => {
-    const added = await readAttachmentImages(files, () => state.attachments.length);
+  bindRequestClick(sendButton, () => isCodexActive() && !$("#messageInput")?.value.trim() && !state.attachments.length ? stopCodex() : sendMessage(), `${task.id}:send-message`);
+  $("#chooseAttachments")?.addEventListener("click", () => $("#fileInput")?.click());
+  const addMessageAttachments = async (files) => {
+    const added = await readAttachments(files, () => state.attachments.length, true);
     if (!added.length || state.selected?.id !== task.id) return;
     state.attachments.push(...added);
-    state.attachmentMenuOpen = false;
     renderWorkspace();
     $("#messageInput")?.focus();
   };
   $("#fileInput")?.addEventListener("change", (event) => {
     const files = [...event.target.files];
     event.target.value = "";
-    void addMessageImages(files);
+    void addMessageAttachments(files);
   });
-  messageInput.addEventListener("paste", (event) => pasteAttachmentImages(event, addMessageImages));
+  messageInput.addEventListener("paste", (event) => pasteAttachmentImages(event, addMessageAttachments));
   $("#workspace").querySelectorAll("[data-remove-attachment]").forEach((button) => button.addEventListener("click", () => { state.attachments.splice(Number(button.dataset.removeAttachment), 1); renderWorkspace(); }));
   $("#toggleModelMenu")?.addEventListener("click", () => setModelMenuOpen(!state.modelMenuOpen));
   $("#modelPickerMenu")?.querySelectorAll("[data-model]").forEach((button) => {
@@ -3292,7 +3396,7 @@ async function sendMessage({ revision = false } = {}) {
   const mode = revision ? "default" : selectedWorkMode(task);
   const approvalID = !isCodexActive() && mode === "plan" && displayPhase(task.phase) === "plan" ? deferredPlanApproval(task) : "";
   if (approvalID && attachments.length) {
-    alert("方案审批意见仅支持文字。请切换到默认问答模式发送图片。");
+    alert("方案审批意见仅支持文字。请切换到默认问答模式发送附件。");
     return;
   }
   const wasActive = isCodexActive();
@@ -3301,7 +3405,7 @@ async function sendMessage({ revision = false } = {}) {
   renderConversationUsageNotice();
   state.sendingMessage = true;
   let pendingSteering = null;
-  if (wasActive && !approvalID && message) {
+  if (wasActive && !approvalID && message && !attachments.length) {
     const pending = pendingSteeringMessages(taskID);
     const count = state.conversation.filter((item) => item.role === "user" && conversationText(item) === message).length;
     const highestPending = Math.max(0, ...pending.filter((item) => item.text === message).map((item) => item.occurrence));
@@ -3314,7 +3418,9 @@ async function sendMessage({ revision = false } = {}) {
     if (previousReply.startedAt) previousReply.elapsedSeconds = turnElapsed(previousReply.startedAt);
     if (!previousReply.finalAnswer) previousReply.finalText = "";
   }
-  const optimisticMessage = appendUserMessage(message, attachments);
+  const images = attachments.filter((attachment) => !attachment.document);
+  const documents = attachments.filter((attachment) => attachment.document);
+  const optimisticMessage = appendUserMessage(message, images, documents.map(({ name }) => name.trim()));
   if (!pendingSteering) stageUserMessage(taskID, optimisticMessage);
   if (releaseChat) {
     renderConversation(true);
@@ -3346,7 +3452,7 @@ async function sendMessage({ revision = false } = {}) {
       });
       if (state.selected?.id === taskID) state.approvalDraft = "";
     } else {
-      const sent = await api(`/api/tasks/${taskID}/messages`, { method: "POST", body: JSON.stringify({ message, ...(attachments.length ? { images: attachments.map((image) => image.dataURL) } : {}), mode, ...turnPreferences() }) });
+      const sent = await api(`/api/tasks/${taskID}/messages`, { method: "POST", body: JSON.stringify({ message, images: images.map(({ dataURL }) => dataURL), documents: documents.map(({ name, dataURL }) => ({ name, dataURL })), mode, ...turnPreferences() }) });
       if (sent?.images?.length) {
         optimisticMessage.images = sent.images;
         delete optimisticMessage.imagePreviews;
@@ -3519,6 +3625,7 @@ async function sendApproval(action, conflictComment, releaseStepId, expectedPhas
   }
   const planReply = recoverablePlanReply(state.selected);
   state.submittingApproval = taskID;
+  if (action === "approve") state.startingDevelopmentTaskID = taskID;
   const message = appendApprovalMessage(state.selected, visibleApprovalMessage(state.selected, action, comment, releaseStepId));
   try {
     await api(`/api/tasks/${taskID}/approvals`, {
@@ -3549,6 +3656,7 @@ async function sendApproval(action, conflictComment, releaseStepId, expectedPhas
     alert(error.message);
   } finally {
     if (state.submittingApproval === taskID) state.submittingApproval = null;
+    if (state.startingDevelopmentTaskID === taskID) state.startingDevelopmentTaskID = null;
     if (state.selected?.id === taskID) renderConversation();
   }
 }
@@ -4321,7 +4429,7 @@ function renderCreateAttachments() {
 $("#createForm").querySelectorAll("textarea").forEach((field) => {
   field.addEventListener("paste", (event) => {
     pasteAttachmentImages(event, async (files) => {
-      createAttachments.push(...await readAttachmentImages(files, () => createAttachments.length));
+      createAttachments.push(...await readAttachments(files, () => createAttachments.length));
       renderCreateAttachments();
     });
   });

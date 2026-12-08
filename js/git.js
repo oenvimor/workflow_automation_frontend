@@ -1,3 +1,4 @@
+import { codeBlock } from "./copy.js";
 import { isButtonRequestPending, runButtonRequest, trackRequestButton } from "./request-button.js";
 
 const escapeHTML = (value = "") => String(value).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -267,7 +268,7 @@ export function createGitExplorer({ api, confirm }) {
     body.removeAttribute("role");
     if (diffData.binary) { body.textContent = "二进制文件，无法展示文本差异。"; return; }
     const text = diffData[diffTab] || "文件为空或没有可展示的文本改动。";
-    body.innerHTML = `${diffData.truncated ? '<p class="git-hint">文件较大，仅展示前 2MB。</p>' : ""}<pre class="git-diff-code">${text.split("\n").map((line) => `<span class="${diffTab === "content" ? "" : line.startsWith("+") ? "added" : line.startsWith("-") ? "removed" : line.startsWith("@@") ? "hunk" : ""}">${escapeHTML(line) || " "}</span>`).join("\n")}</pre>`;
+    body.innerHTML = `${diffData.truncated ? '<p class="git-hint">文件较大，仅展示前 2MB。</p>' : ""}${codeBlock(`<pre class="git-diff-code">${text.split("\n").map((line) => `<span class="${diffTab === "content" ? "" : line.startsWith("+") ? "added" : line.startsWith("-") ? "removed" : line.startsWith("@@") ? "hunk" : ""}">${escapeHTML(line)}</span>`).join("\n")}</pre>`)}`;
   }
 
   window.setInterval(() => {
