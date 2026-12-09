@@ -41,6 +41,11 @@ function bindRequestClick(button, request, key = button?.id) {
   button.addEventListener("click", () => void runButtonRequest(button, request));
 }
 const sidebarResizeHandle = $("#sidebarResizeHandle");
+function restoreSidebarWidth() {
+  const rememberedWidth = Number(localStorage.getItem("workflow.sidebarWidth"));
+  setWorkspaceSidebarWidth(rememberedWidth > 0 ? rememberedWidth : 280);
+}
+
 function setWorkspaceSidebarWidth(width) {
   const max = Math.max(280, Math.min(460, window.innerWidth - 420));
   const value = Math.round(Math.max(220, Math.min(max, width)));
@@ -48,6 +53,9 @@ function setWorkspaceSidebarWidth(width) {
   sidebarResizeHandle.setAttribute("aria-valuenow", String(value));
   return value;
 }
+restoreSidebarWidth();
+window.addEventListener("resize", restoreSidebarWidth);
+
 sidebarResizeHandle.addEventListener("pointerdown", (event) => {
   if (window.matchMedia("(max-width: 800px)").matches || event.button !== 0) return;
   event.preventDefault();
@@ -1304,25 +1312,33 @@ window.setInterval(() => {
 }, 250);
 document.addEventListener("visibilitychange", refreshVisibleTasks);
 
-async function refreshStatus() {
-  try {
-    const status = await api("/api/status");
-    setConnection("codex", status.connections.codex);
-    setConnection("mysql", status.connections.mysql);
-  } catch {
-    setConnection("mysql", "error");
-  }
+let statusRequest;
+const connectionNames = ["codex", "mysql", "apifox"];
+
+function refreshStatus() {
+  statusRequest ??= api("/api/status", { cache: "no-store" })
+    .then(({ connections }) => {
+      for (const name of connectionNames) setConnection(name, connections[name]);
+    })
+    .catch(() => {
+      for (const name of connectionNames) setConnection(name, "error");
+    })
+    .finally(() => { statusRequest = undefined; });
+  return statusRequest;
 }
 
 function setConnection(name, value) {
   const label = $(`#${name}State`);
   const dot = $(`#${name}Dot`);
-  label.textContent = value === "online" ? "在线"
-    : value === "available" ? "命令可用"
-      : value === "unavailable" ? "不可用"
-        : value === "error" ? "连接错误" : "检测中";
-  dot.className = value === "online" ? "" : value === "available" ? "warn" : "fail";
+  label.textContent = value === "available" ? "可用"
+    : value === "unavailable" ? "不可用" : "检测失败";
+  dot.className = value === "available" ? "" : "fail";
 }
+
+window.setInterval(() => { if (!document.hidden) void refreshStatus(); }, 60_000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) void refreshStatus();
+});
 
 function setupTaskColumnResizing() {
   const table = $(".task-table");
@@ -1779,8 +1795,6 @@ function initialConversation(task, existingMessage) {
 }
 
 function showTaskWorkspace() {
-  const rememberedSidebarWidth = Number(localStorage.getItem("workflow.sidebarWidth"));
-  if (window.innerWidth > 800) setWorkspaceSidebarWidth(rememberedSidebarWidth > 0 ? rememberedSidebarWidth : 280);
   document.body.classList.add("workspace-active");
   $("#listPage").classList.add("hidden");
   $("#workspacePage").classList.remove("hidden");
