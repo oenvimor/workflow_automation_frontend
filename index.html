@@ -1,7 +1,33 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f5f6f8"><meta name="description" content="Codex 本机研发工作流工作台"><title>本地开发工作流</title><link rel="icon" type="image/svg+xml" href="/favicon.svg"><link rel="stylesheet" href="/css/style.css"></head>
 <body><div class="app-shell">
-  <aside class="sidebar"><div class="brand"><div class="brand-mark">W</div><div class="brand-text"><strong>Workflow</strong><span>本机开发工作台</span></div><button type="button" class="sidebar-settings" id="openSettings" aria-label="设置" title="设置" aria-haspopup="dialog" aria-controls="settingsDialog" aria-expanded="false"><svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M9.4 2.5h5.2l.7 2.7 1.4.8 2.7-.8 2.6 4.5-2 1.9v1.6l2 1.9-2.6 4.5-2.7-.8-1.4.8-.7 2.7H9.4l-.7-2.7-1.4-.8-2.7.8L2 15.1l2-1.9v-1.6L2 9.7l2.6-4.5 2.7.8 1.4-.8.7-2.7ZM12 8.8a3.6 3.6 0 1 0 0 7.2 3.6 3.6 0 0 0 0-7.2Z"/></svg></button></div><button type="button" class="git-mobile-toggle hidden" id="toggleGitExplorer" aria-label="源代码管理" aria-expanded="false">⑂</button><section id="gitExplorer" class="git-explorer hidden" aria-label="源代码管理"></section>
+  <aside class="sidebar"><div class="brand"><div class="brand-mark">W</div><div class="brand-text"><strong>Workflow</strong><span>本机开发工作台</span></div><button type="button" class="sidebar-settings" id="openSettings" aria-label="设置" title="设置" aria-haspopup="dialog" aria-controls="settingsDialog" aria-expanded="false"><svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M9.4 2.5h5.2l.7 2.7 1.4.8 2.7-.8 2.6 4.5-2 1.9v1.6l2 1.9-2.6 4.5-2.7-.8-1.4.8-.7 2.7H9.4l-.7-2.7-1.4-.8-2.7.8L2 15.1l2-1.9v-1.6L2 9.7l2.6-4.5 2.7.8 1.4-.8.7-2.7ZM12 8.8a3.6 3.6 0 1 0 0 7.2 3.6 3.6 0 0 0 0-7.2Z"/></svg></button></div>
+    <nav class="workbench-nav" aria-label="工作台导航">
+      <div class="workbench-nav-group" role="group" aria-labelledby="tasksNavHeading">
+        <button type="button" class="workbench-nav-heading" id="tasksNavHeading" aria-expanded="true" aria-controls="taskNavLinks"><svg class="workbench-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="14" rx="2"/><path d="M8 6V4h8v2M3 11h18M10 11v2h4v-2"/></svg><span>任务管理</span><span class="workbench-nav-chevron" aria-hidden="true"></span></button>
+        <div class="workbench-nav-links" id="taskNavLinks">
+          <div class="workbench-nav-items">
+            <a id="navTasks" href="#/tasks" data-page-link aria-current="page" title="任务列表">
+              <svg class="workbench-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m3 6 2 2 3-3M11 7h10m-18 5 2 2 3-3m3 2h10m-18 5 2 2 3-3m3 2h10"/></svg><span>任务列表</span>
+            </a>
+            <a id="navArchives" href="#/archives" data-page-link title="归档管理">
+              <svg class="workbench-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9m-9 4h4"/></svg><span>归档管理</span>
+            </a>
+          </div>
+        </div>
+      </div>
+      <div class="workbench-nav-group" role="group" aria-labelledby="requirementsNavHeading">
+        <button type="button" class="workbench-nav-heading" id="requirementsNavHeading" aria-expanded="true" aria-controls="requirementNavLinks"><svg class="workbench-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="16" rx="2"/><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M9 12h6m-6 4h6"/></svg><span>需求管理</span><span class="workbench-nav-chevron" aria-hidden="true"></span></button>
+        <div class="workbench-nav-links" id="requirementNavLinks">
+          <div class="workbench-nav-items">
+            <a id="navRequirements" href="#/requirements" data-page-link title="需求列表">
+              <svg class="workbench-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v13a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V3Zm8 0v5h4m-9 4h6m-6 4h6"/></svg><span>需求列表</span>
+            </a>
+          </div>
+        </div>
+      </div>
+    </nav>
+    <button type="button" class="git-mobile-toggle hidden" id="toggleGitExplorer" aria-label="源代码管理" aria-expanded="false">⑂</button><section id="gitExplorer" class="git-explorer hidden" aria-label="源代码管理"></section>
     <div class="sidebar-footer">
     <section class="sidebar-usage" aria-label="模型用量">
       <div class="sidebar-usage-actions">
@@ -14,12 +40,86 @@
     <div class="side-bottom"><div class="side-label">连接状态</div><div class="connection"><i id="codexDot" class="warn"></i><span>Codex 会话</span><b id="codexState">检测中</b></div><div class="connection"><i id="mysqlDot" class="warn"></i><span>MySQL MCP</span><b id="mysqlState">检测中</b></div><div class="connection"><i id="apifoxDot" class="warn"></i><span>Apifox MCP</span><b id="apifoxState">检测中</b></div><div class="user-chip"><div class="avatar">本</div><span>本机工作区</span><span class="more">···</span></div></div>
         </div>
     <div id="sidebarResizeHandle" class="sidebar-resize-handle" role="separator" tabindex="0" aria-orientation="vertical" aria-valuemin="220" aria-valuemax="460" aria-label="拖动调整左侧栏宽度" title="拖动调整左侧栏宽度"></div></aside>
-  <main class="main"><header class="topbar"><div><div class="eyebrow">LOCAL WORKFLOW</div><h1 id="pageTitle">开发工作流</h1></div><div class="top-actions"><span class="local-badge"><i></i>仅本机访问</span><span id="codexReloadStatus" class="codex-reload-status" role="status"></span><button type="button" class="button" id="reloadCodex" aria-label="重启 Codex 服务">重启 Codex</button><button type="button" class="button" id="updateStable">更新到稳定版</button><button class="button primary" id="newTask">＋ 新建任务</button></div></header>
-    <div class="error-banner hidden" id="globalError"></div>
-    <section id="listPage"><div id="stableReleaseStatus" class="stable-release-status hidden" role="status"><span id="stableReleaseMessage"></span></div><div class="intro-row"><div><h2>任务</h2><p>在一个地方跟进 Codex 开发任务、阶段和需要你处理的事项。</p></div><div class="updated" id="taskCount">0 个任务</div></div><div class="filters" id="filters" role="tablist" aria-label="筛选任务"><button class="filter active" data-filter="all" role="tab" aria-selected="true">已创建</button><button class="filter" data-filter="running" role="tab" aria-selected="false">进行中 <span id="runningCount" class="filter-count hidden"></span></button><button class="filter" data-filter="waiting" role="tab" aria-selected="false">待处理 <span id="waitingCount" class="filter-count hidden"></span></button><button class="filter" data-filter="done" role="tab" aria-selected="false">已完成</button><button class="filter" data-filter="archived" role="tab" aria-selected="false">已归档</button></div><div id="archiveFilterBar" class="archive-filter-bar hidden"><div class="archive-picker" id="archiveFilterPicker"></div><button type="button" class="button" id="manageArchiveGroups">管理分组</button></div><div class="task-table card"><div class="table-head"><div class="task-column-heading">任务名称<span class="task-column-resize" data-task-column="title" role="separator" tabindex="0" aria-label="调整任务名称列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div><div class="task-column-heading">仓库<span class="task-column-resize" data-task-column="repo" role="separator" tabindex="0" aria-label="调整仓库列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div><div class="task-column-heading">分组<span class="task-column-resize" data-task-column="group" role="separator" tabindex="0" aria-label="调整分组列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div><div class="task-column-heading">当前阶段<span class="task-column-resize" data-task-column="phase" role="separator" tabindex="0" aria-label="调整当前阶段列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div><div class="task-column-heading">状态<span class="task-column-resize" data-task-column="status" role="separator" tabindex="0" aria-label="调整状态列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div><div class="task-column-heading">更新时间<span class="task-column-resize" data-task-column="time" role="separator" tabindex="0" aria-label="调整更新时间列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div></div><div id="taskRows"></div><div class="empty hidden" id="empty"><div class="empty-icon">⌘</div><h3>从一个开发任务开始</h3><p>选择本地仓库并描述需求，工作台会把任务交给 Codex。</p><button class="button primary" id="emptyNew">创建第一个任务</button></div></div><nav class="task-pagination" aria-label="任务分页"><label for="taskPageSize">每页</label><select id="taskPageSize"><option value="10">10 条</option><option value="20">20 条</option><option value="50">50 条</option><option value="100">100 条</option></select><div id="taskPages" class="task-pages"></div></nav></section>
+  <main class="main"><header class="topbar"><div><div class="eyebrow">LOCAL WORKFLOW</div><h1 id="pageTitle">任务列表</h1></div><div class="top-actions"><span class="local-badge"><i></i>仅本机访问</span><span id="codexReloadStatus" class="codex-reload-status" role="status"></span><button type="button" class="button" id="reloadCodex" aria-label="重启 Codex 服务">重启 Codex</button><button type="button" class="button" id="updateStable">更新到稳定版</button><button class="button primary" id="newTask">＋ 新建任务</button><button class="button primary" id="newRequirement" type="button" hidden>＋ 新建需求</button></div></header>
+    <div class="error-banner hidden" id="globalError" role="alert"></div>
+    <section id="listPage"><div id="stableReleaseStatus" class="stable-release-status hidden"><span id="stableReleaseMessage" role="status"></span><button type="button" id="dismissStableRelease" class="stable-release-dismiss" aria-label="关闭更新提示" hidden>×</button></div><div class="intro-row"><div><h2>任务</h2><p>在一个地方跟进 Codex 开发任务、阶段和需要你处理的事项。</p></div><div class="updated" id="taskCount">0 个任务</div></div><form class="list-filters" id="taskListFilters"><label>状态<select id="taskStatusFilter"><option value="all">全部</option><option value="created">已创建</option><option value="running">进行中</option><option value="waiting">待处理</option><option value="done">已完成</option></select></label><label>名称<input id="taskNameSearch" type="search" placeholder="搜索任务名称" maxlength="200"></label></form><div id="taskListContent"><div class="task-table card"><div class="table-head"><div class="task-column-heading">任务名称<span class="task-column-resize" data-task-column="title" role="separator" tabindex="0" aria-label="调整任务名称列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div><div class="task-column-heading">仓库<span class="task-column-resize" data-task-column="repo" role="separator" tabindex="0" aria-label="调整仓库列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div><div class="task-column-heading">分组<span class="task-column-resize" data-task-column="group" role="separator" tabindex="0" aria-label="调整分组列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div><div class="task-column-heading">当前阶段<span class="task-column-resize" data-task-column="phase" role="separator" tabindex="0" aria-label="调整当前阶段列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div><div class="task-column-heading">状态<span class="task-column-resize" data-task-column="status" role="separator" tabindex="0" aria-label="调整状态列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div><div class="task-column-heading">更新时间<span class="task-column-resize" data-task-column="time" role="separator" tabindex="0" aria-label="调整更新时间列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div></div><div id="taskRows"></div><div class="empty hidden" id="empty"><div class="empty-icon">⌘</div><h3>从一个开发任务开始</h3><p>选择本地仓库并描述需求，工作台会把任务交给 Codex。</p><button class="button primary" id="emptyNew">创建第一个任务</button></div></div><nav class="task-pagination" aria-label="任务分页"><label for="taskPageSize">每页</label><select id="taskPageSize"><option value="10">10 条</option><option value="20">20 条</option><option value="50">50 条</option><option value="100">100 条</option></select><div id="taskPages" class="task-pages"></div></nav></div></section>
+    <section id="archivePage" class="hidden" aria-label="归档管理">
+      <div class="intro-row"><div><h2>已归档任务</h2><p>按分组查看、移动或恢复已归档的开发任务。</p></div><div class="updated" id="archivedTaskCount">0 个任务</div></div>
+      <div id="archiveFilterBar" class="archive-filter-bar"><div class="archive-picker" id="archiveFilterPicker"></div><button type="button" class="button" id="manageArchiveGroups">管理分组</button></div>
+    </section>
+    <section id="requirementsPage" class="hidden" aria-label="需求列表">
+      <div id="requirementsListView">
+        <div class="intro-row"><div><h2>需求</h2><p>查看和整理手动录入的需求，准备好后转为开发任务。</p></div><div class="updated" id="requirementCount" role="status"></div></div>
+        <form class="list-filters" id="requirementListFilters">
+          <label>状态<select id="requirementStatusFilter"><option value="all">全部</option><option value="pending">待处理</option><option value="converted">已转开发</option></select></label>
+          <label>名称<input id="requirementNameSearch" type="search" placeholder="搜索需求名称" maxlength="200"></label>
+        </form>
+        <div id="requirementListError" class="requirement-message" hidden>
+          <span id="requirementListErrorMessage" role="alert"></span>
+          <button class="button" type="button" id="retryRequirementList">重试</button>
+        </div>
+        <div id="requirementTable" class="task-table card requirement-table">
+          <div class="table-head">
+            <div class="task-column-heading">需求名称<span class="task-column-resize" data-task-column="title" role="separator" tabindex="0" aria-label="调整需求名称列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div>
+            <div class="task-column-heading">优先级<span class="task-column-resize" data-task-column="priority" role="separator" tabindex="0" aria-label="调整优先级列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div>
+            <div class="task-column-heading">需求状态<span class="task-column-resize" data-task-column="requirement-status" role="separator" tabindex="0" aria-label="调整需求状态列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div>
+            <div class="task-column-heading">截止日期<span class="task-column-resize" data-task-column="due" role="separator" tabindex="0" aria-label="调整截止日期列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div>
+            <div class="task-column-heading">创建时间<span class="task-column-resize" data-task-column="time" role="separator" tabindex="0" aria-label="调整创建时间列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div>
+            <div class="task-column-heading">操作</div>
+          </div>
+          <div id="requirementRows"></div>
+          <div class="empty" id="requirementListMessage" role="status" hidden>
+            <div class="empty-icon" id="requirementEmptyIcon" aria-hidden="true" hidden>⌘</div>
+            <h3 id="requirementListStatus"></h3>
+            <p id="requirementEmptyDescription" hidden>切换需求状态，或创建需求。</p>
+            <button class="button primary" type="button" id="emptyNewRequirement" hidden>创建需求</button>
+          </div>
+        </div>
+        <nav id="requirementPagination" class="task-pagination" aria-label="需求分页">
+          <label for="requirementPageSize">每页</label><select id="requirementPageSize"><option value="10">10 条</option><option value="20" selected>20 条</option><option value="50">50 条</option><option value="100">100 条</option></select>
+          <div id="requirementPages" class="task-pages"></div>
+        </nav>
+      </div>
+      <div id="requirementDetailView" hidden>
+        <a class="back-link" href="#/requirements" data-page-link>← 所有需求</a>
+        <div id="requirementDetailStatus" class="requirement-message" role="status"></div>
+        <button class="button" type="button" id="retryRequirementDetail" hidden>重试</button>
+        <article id="requirementDetailCard" class="card requirement-detail" hidden></article>
+      </div>
+    </section>
     <section id="workspacePage" class="hidden"><button class="back-link" id="backToTasks">← 所有任务</button><div id="workspace"></div></section>
   </main>
 </div>
+  <dialog id="requirementDialog" aria-labelledby="requirementDialogTitle">
+    <form id="requirementForm" class="requirement-form">
+      <div class="modal-head"><h2 id="requirementDialogTitle">新建需求</h2></div>
+      <label>标题 <em>*</em><input name="title" type="text" maxlength="200" required></label>
+      <label>需求正文 <em>*</em><textarea name="body" rows="8" maxlength="50000" required></textarea></label>
+      <label>原始链接<input name="sourceUrl" type="url" maxlength="2048" placeholder="https://"></label>
+      <div class="requirement-form-fields">
+        <label>优先级<select name="priority" class="requirement-priority-select"><option value="">未设置</option><option value="high">P0</option><option value="normal">P1</option><option value="low">P2</option></select></label>
+        <label>截止日期<input name="dueDate" type="date" min="1000-01-01" max="9999-12-31"></label>
+      </div>
+      <p id="requirementFormError" class="form-error" role="alert" hidden></p>
+      <div class="modal-actions">
+        <button id="cancelRequirement" type="button" class="button">取消</button>
+        <button class="button primary" type="submit" id="saveRequirement">保存需求</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="deleteRequirementDialog" aria-labelledby="deleteRequirementTitle" aria-describedby="deleteRequirementDescription">
+    <form id="deleteRequirementForm" class="requirement-form">
+      <div class="modal-head">
+        <h2 id="deleteRequirementTitle">确认删除需求</h2>
+        <p id="deleteRequirementDescription"></p>
+      </div>
+      <div id="deleteRequirementError" class="form-error" role="alert" hidden></div>
+      <div class="modal-actions">
+        <button id="cancelDeleteRequirement" type="button" class="button" autofocus>取消</button>
+        <button id="confirmDeleteRequirement" type="submit" class="button archive-button">确认删除</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="archiveTaskDialog" class="archive-dialog" aria-labelledby="archiveTaskTitle">
     <form id="archiveTaskForm" class="archive-dialog-content">
       <h2 id="archiveTaskTitle">归档任务</h2>

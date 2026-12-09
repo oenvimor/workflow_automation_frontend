@@ -1,3 +1,4 @@
+import { requirementViews } from "./requirements.js";
 import { codeBlock, copyButton } from "./copy.js";
 import { createGitExplorer } from "./git.js";
 import { runButtonRequest, trackRequestButton } from "./request-button.js";
@@ -1277,8 +1278,10 @@ async function refreshTasks() {
     renderRows();
     if (state.filter === "archived") await refreshArchiveGroups();
   } catch (error) {
-    $("#globalError").textContent = `无法读取工作台数据：${error.message}`;
-    $("#globalError").classList.remove("hidden");
+    if ($("#requirementsPage").classList.contains("hidden")) {
+      $("#globalError").textContent = `无法读取工作台数据：${error.message}`;
+      $("#globalError").classList.remove("hidden");
+    }
     setConnection("mysql", "error");
   } finally {
     state.tasksRefreshing = false;
@@ -1286,7 +1289,7 @@ async function refreshTasks() {
 }
 
 async function refreshVisibleTasks() {
-  if (document.hidden) return;
+  if (document.hidden || !$("#requirementsPage").classList.contains("hidden")) return;
   if (!state.selected) {
     await refreshTasks();
     return;
@@ -1340,13 +1343,11 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden) void refreshStatus();
 });
 
-function setupTaskColumnResizing() {
-  const table = $(".task-table");
+function setupColumnResizing(table, storageKey, defaults) {
   const handles = [...table.querySelectorAll("[data-task-column]")];
-  const defaults = [170, 145, 84, 86, 82, 78];
   const widths = new Map();
   try {
-    const saved = JSON.parse(localStorage.getItem("workflow.taskColumns") || "{}");
+    const saved = JSON.parse(localStorage.getItem(storageKey) || "{}");
     for (const handle of handles) {
       const key = handle.dataset.taskColumn;
       const width = saved[key];
@@ -1368,7 +1369,7 @@ function setupTaskColumnResizing() {
     widths.set(handle.dataset.taskColumn, Math.max(64, Math.min(1200, Math.round(width))));
     applyWidths();
   }
-  const save = () => localStorage.setItem("workflow.taskColumns", JSON.stringify(Object.fromEntries(widths)));
+  const save = () => localStorage.setItem(storageKey, JSON.stringify(Object.fromEntries(widths)));
   for (const handle of handles) {
     let drag;
     handle.addEventListener("pointerdown", (event) => {
@@ -1403,13 +1404,15 @@ function setupTaskColumnResizing() {
     }
   }).observe(table);
 }
-setupTaskColumnResizing();
+setupColumnResizing($("#listPage .task-table"), "workflow.taskColumns", [170, 145, 84, 86, 82, 78]);
+setupColumnResizing($("#requirementTable"), "workflow.requirementColumns", [170, 72, 96, 94, 78]);
 
 function taskPageKey() {
   return state.filter === "archived" ? `archived:${state.archiveGroupFilter}` : state.filter;
 }
 
 function renderRows() {
+  const keyword = $("#taskNameSearch").value.trim().toLowerCase();
   const tasks = state.tasks.filter((task) => {
     if (state.filter === "archived") {
       if (!isArchived(task)) return false;
@@ -1417,7 +1420,8 @@ function renderRows() {
       return group === state.archiveGroupFilter ||
         state.archiveGroups.some(({ id, parentId }) => id === group && parentId === state.archiveGroupFilter);
     }
-    if (isArchived(task)) return false;
+    if (isArchived(task) || (keyword && !task.title.toLowerCase().includes(keyword))) return false;
+    if (state.filter === "created") return displayPhase(task.phase) === "plan";
     if (state.filter === "waiting") return needsUserAction(task);
     if (state.filter === "done") return isCompleted(task);
     if (state.filter === "running") return !isCompleted(task) && !needsUserAction(task);
@@ -1427,15 +1431,8 @@ function renderRows() {
       const bWaiting = needsUserAction(b) ? 1 : 0;
     return bWaiting - aWaiting || (new Date(b.updatedAt).getTime() || 0) - (new Date(a.updatedAt).getTime() || 0);
 	});
-  $("#taskCount").textContent = `${tasks.length} 个任务`;
-  const activeTasks = state.tasks.filter((task) => !isArchived(task));
-  const runningCount = activeTasks.filter((task) => !isCompleted(task) && !needsUserAction(task)).length;
-  $("#runningCount").textContent = runningCount;
-  $("#runningCount").classList.toggle("hidden", runningCount === 0);
-  const waitingCount = activeTasks.filter(needsUserAction).length;
-  $("#waitingCount").textContent = waitingCount;
-  $("#waitingCount").classList.toggle("hidden", waitingCount === 0);
-  $("#archiveFilterBar").classList.toggle("hidden", state.filter !== "archived");
+  const showingArchives = state.filter === "archived";
+  $(showingArchives ? "#archivedTaskCount" : "#taskCount").textContent = `${tasks.length} 个任务`;
   const pageCount = Math.ceil(tasks.length / state.taskPageSize);
   const pageKey = taskPageKey();
   state.taskPage = Math.min(state.taskPagesByFilter.get(pageKey) || 1, Math.max(1, pageCount));
@@ -1482,7 +1479,11 @@ function renderRows() {
   existing.forEach((row) => row.remove());
   $("#empty").classList.toggle("hidden", tasks.length !== 0);
   $("#taskRows").classList.toggle("hidden", tasks.length === 0);
-  if (tasks.length === 0 && state.tasks.length > 0) {
+  $("#emptyNew").hidden = showingArchives;
+  if (showingArchives) {
+    $("#empty h3").textContent = "当前分组没有已归档任务";
+    $("#empty p").textContent = "可以切换分组，或从任务工作区归档任务。";
+  } else if (tasks.length === 0 && state.tasks.length > 0) {
     $("#empty h3").textContent = "没有符合条件的任务";
     $("#empty p").textContent = "换一个筛选条件，或创建任务。";
     $("#emptyNew").textContent = "创建任务";
@@ -1491,29 +1492,46 @@ function renderRows() {
     $("#empty p").textContent = "选择本地仓库并描述需求，工作台会把任务交给 Codex。";
     $("#emptyNew").textContent = "创建任务";
   }
-  document.querySelectorAll(".filter").forEach((item) => {
-    item.setAttribute("aria-selected", String(item.dataset.filter === state.filter));
-  });
   positionTaskSelections();
 }
 
-async function openTask(id) {
-  stopConversationStream();
-  state.historyPhase = null;
+function openTask(id, section = state.filter === "archived" ? "archives" : "tasks") {
+  return navigate("#/" + section + "/" + encodeURIComponent(id));
+}
+
+async function loadRoutedTask(id, signal) {
+  $("#workspace").replaceChildren(Object.assign(document.createElement("p"), { textContent: "正在读取任务…" }));
   try {
-    state.selected = await api(taskURL("detail", id));
+    const task = await api(taskURL("detail", id), { signal });
+    if (signal.aborted) return;
+    const archived = isArchived(task);
+    if (archived !== (state.filter === "archived")) {
+      state.filter = archived ? "archived" : activeTaskFilter;
+      activeRouteHash = "#/" + (archived ? "archives" : "tasks") + "/" + encodeURIComponent(id);
+      history.replaceState(null, "", activeRouteHash);
+      showTaskWorkspace(archived);
+    }
+    state.selected = task;
     state.attachments = [];
-    state.conversation = initialConversation(state.selected);
+    state.conversation = initialConversation(task);
     state.conversationError = "";
     state.conversationLoading = true;
     state.codexModelsLoading = !state.codexModels.length;
-    showTaskWorkspace();
     renderWorkspace({ entering: true });
     startConversationStream(id);
     void loadTaskConversation(id);
     if (!state.codexModels.length) void loadCodexModels();
   } catch (error) {
-    alert(error.message);
+    if (signal.aborted) return;
+    const message = document.createElement("p");
+    message.setAttribute("role", "alert");
+    message.textContent = error.message;
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "button";
+    retry.textContent = "重试";
+    retry.addEventListener("click", () => openTask(id));
+    $("#workspace").replaceChildren(message, retry);
   }
 }
 
@@ -1794,12 +1812,109 @@ function initialConversation(task, existingMessage) {
   return [{ role: "user", text, images: task.result?.initialImageNames || [], createdAt: task.createdAt }];
 }
 
-function showTaskWorkspace() {
-  document.body.classList.add("workspace-active");
-  $("#listPage").classList.add("hidden");
-  $("#workspacePage").classList.remove("hidden");
-  $("#pageTitle").textContent = "任务工作区";
+let routeTaskRequest;
+let originatingRequirementID = "";
+let activeRouteHash;
+let activeTaskFilter = state.filter;
+
+function setPage(section, title, archiveNavigation = section === "archivePage") {
+  document.body.classList.toggle("workspace-active", section === "workspacePage");
+  for (const id of ["listPage", "archivePage", "workspacePage", "requirementsPage"]) {
+    document.getElementById(id).classList.toggle("hidden", id !== section);
+  }
+  const showingRequirements = section === "requirementsPage";
+  $("#newTask").hidden = showingRequirements || archiveNavigation;
+  $("#newRequirement").hidden = !showingRequirements;
+  $("#pageTitle").textContent = title;
+  const current = showingRequirements ? $("#navRequirements") : archiveNavigation ? $("#navArchives") : $("#navTasks");
+  for (const link of document.querySelectorAll(".workbench-nav a")) {
+    if (link === current) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
 }
+
+function showTaskWorkspace(archiveNavigation = false) {
+  $("#backToTasks").textContent = archiveNavigation ? "← 归档管理" : "← 所有任务";
+  setPage("workspacePage", "任务工作区", archiveNavigation);
+}
+
+function leaveTaskWorkspace() {
+  state.pendingCreation = null;
+  state.historyPhase = null;
+  stopConversationStream();
+  setModelMenuOpen(false);
+  gitExplorer.setTask(null);
+  state.selected = null;
+  state.draft = "";
+  state.approvalDraft = "";
+  state.attachments = [];
+}
+
+function navigate(hash, { replace = false } = {}) {
+  if (location.hash !== hash) {
+    if (replace) {
+      history.replaceState(null, "", hash);
+    } else {
+      if (!location.hash) history.replaceState(null, "", "#/tasks");
+      history.pushState(null, "", hash);
+    }
+    window.scrollTo(0, 0);
+  }
+  return renderRoute();
+}
+
+function renderRoute() {
+  activeRouteHash = location.hash;
+  routeTaskRequest?.abort();
+  requirements.leave();
+  leaveTaskWorkspace();
+  if ($("#createDialog").open) $("#createDialog").close();
+  const [, section, id] = location.hash.match(/^#\/(tasks|archives|requirements)(?:\/([A-Za-z0-9_-]+))?$/) || [];
+  if (section === "requirements") {
+    setPage("requirementsPage", id ? "需求详情" : "需求列表");
+    $("#globalError").classList.add("hidden");
+    return requirements.show(id);
+  }
+  const showingArchives = section === "archives";
+  state.filter = showingArchives ? "archived" : activeTaskFilter;
+  if ((section === "tasks" || showingArchives) && id) {
+    showTaskWorkspace(showingArchives);
+    routeTaskRequest = new AbortController();
+    return loadRoutedTask(id, routeTaskRequest.signal);
+  }
+  const listSection = showingArchives ? "archivePage" : "listPage";
+  const container = document.getElementById(listSection);
+  const listContent = $("#taskListContent");
+  if (listContent.parentElement !== container) container.append(listContent);
+  setPage(listSection, showingArchives ? "归档管理" : "任务列表");
+  renderRows();
+  return refreshTasks();
+}
+
+function openCreateTask(item) {
+  const dialog = $("#createDialog");
+  const form = $("#createForm");
+  if (item || originatingRequirementID) {
+    form.reset();
+    createAttachments.length = 0;
+    renderCreateAttachments();
+  }
+  originatingRequirementID = item?.id || "";
+  $("#formError").classList.add("hidden");
+  if (item) form.elements.requirement.value = item.title + "\n\n" + item.body;
+  dialog.showModal();
+}
+
+const requirements = requirementViews({
+  api, navigate, createTask: openCreateTask, positionLiquidSelection, renderNumberedPages, timeAgo,
+  describeTask(item) {
+    const phase = phaseLabels[displayPhase(item.taskPhase)] || item.taskPhase;
+    const status = item.taskStatus || item.taskArchived
+      ? taskState({ phase: item.taskPhase, status: item.taskStatus, archivedAt: item.taskArchived })
+      : [];
+    return { phase, status };
+  },
+});
 
 function celebrateTaskCompletion() {
   if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
@@ -3865,22 +3980,39 @@ function positionLiquidSelection(container, selector) {
 }
 
 function positionTaskSelections() {
-  positionLiquidSelection($("#filters"), '[aria-selected="true"]');
   positionLiquidSelection($("#taskPages"), '[aria-current="page"]');
 }
 window.addEventListener("resize", positionTaskSelections);
+const workbenchNav = $(".workbench-nav");
+for (const button of workbenchNav.querySelectorAll(".workbench-nav-heading")) {
+  const links = document.getElementById(button.getAttribute("aria-controls"));
+  const storageKey = "workflow.navigation." + links.id;
+  function setExpanded(expanded) {
+    links.inert = !expanded;
+    button.setAttribute("aria-expanded", String(expanded));
+  }
+  setExpanded(localStorage.getItem(storageKey) !== "collapsed");
+  button.addEventListener("click", () => {
+    const expanded = button.getAttribute("aria-expanded") !== "true";
+    setExpanded(expanded);
+    localStorage.setItem(storageKey, expanded ? "expanded" : "collapsed");
+  });
+}
 
-function renderTaskPages(pageCount) {
-  const pages = $("#taskPages");
-  if (Number(pages.dataset.count) === pageCount && Number(pages.dataset.current) === state.taskPage) return;
+function renderNumberedPages(pages, pageCount, currentPage, fallbackFocus) {
+  if (Number(pages.dataset.count) === pageCount && Number(pages.dataset.current) === currentPage) return;
   const focusedPage = pages.contains(document.activeElement);
   pages.dataset.count = String(pageCount);
-  pages.dataset.current = String(state.taskPage);
+  pages.dataset.current = String(currentPage);
   pages.innerHTML = pageCount > 1 ? Array.from({ length: pageCount }, (_, i) => {
     const page = i + 1;
-    return `<button type="button" class="page-button" data-task-page="${page}" aria-label="第 ${page} 页"${page === state.taskPage ? ' aria-current="page"' : ""}>${page}</button>`;
+    return `<button type="button" class="page-button" data-page-number="${page}" aria-label="第 ${page} 页"${page === currentPage ? ' aria-current="page"' : ""}>${page}</button>`;
   }).join("") : "";
-  if (focusedPage) (pages.querySelector("[aria-current]") || $("#taskPageSize")).focus();
+  if (focusedPage) (pages.querySelector("[aria-current]") || fallbackFocus)?.focus();
+}
+
+function renderTaskPages(pageCount) {
+  renderNumberedPages($("#taskPages"), pageCount, state.taskPage, $("#taskPageSize"));
 }
 
 $("#taskPageSize").value = String(state.taskPageSize);
@@ -3891,9 +4023,9 @@ $("#taskPageSize").addEventListener("change", (event) => {
   renderRows();
 });
 $("#taskPages").addEventListener("click", (event) => {
-  const button = event.target.closest("[data-task-page]");
+  const button = event.target.closest("[data-page-number]");
   if (!button) return;
-  state.taskPagesByFilter.set(taskPageKey(), Number(button.dataset.taskPage));
+  state.taskPagesByFilter.set(taskPageKey(), Number(button.dataset.pageNumber));
   renderRows();
 });
 
@@ -4344,7 +4476,7 @@ async function toggleArchive() {
   return runButtonRequest($("#toggleArchive"), async () => {
     try {
       await api("/api/tasks/archive", { method: "DELETE", body: JSON.stringify({ taskId: task.id }) });
-      await openTask(task.id);
+      if (state.selected?.id === task.id) await openTask(task.id, "tasks");
     } catch (error) {
       alert(error.message);
     }
@@ -4411,23 +4543,49 @@ $("#cancelDirectory").addEventListener("click", () => $("#directoryDialog").clos
 $("#directoryDialog").addEventListener("click", (event) => { if (event.target === $("#directoryDialog")) $("#directoryDialog").close(); });
 
 let stableReleasePoll;
+let stableReleaseExpiry;
+let stableReleaseNoticeKey;
 let stableReleaseRunning = false;
 const stableReleaseButton = $("#updateStable");
+const stableReleasePanel = $("#stableReleaseStatus");
+const stableReleaseDismiss = $("#dismissStableRelease");
+const stableReleaseStorageKey = "workflow.dismissedStableRelease";
 
-function displayStableRelease(status, message) {
-  const panel = $("#stableReleaseStatus");
-  panel.dataset.status = status;
-  panel.classList.toggle("hidden", status === "idle");
-  $("#stableReleaseMessage").textContent = message || "";
+function hideStableRelease() {
+  window.clearTimeout(stableReleaseExpiry);
+  stableReleasePanel.classList.add("hidden");
+}
+
+stableReleaseDismiss.addEventListener("click", () => {
+  if (stableReleaseNoticeKey) sessionStorage.setItem(stableReleaseStorageKey, stableReleaseNoticeKey);
+  hideStableRelease();
+  stableReleaseButton.focus();
+});
+
+function displayStableRelease(status, message, updatedAt) {
+  window.clearTimeout(stableReleaseExpiry);
+  stableReleasePanel.dataset.status = status;
   stableReleaseRunning = status === "running";
   stableReleaseButton.disabled = stableReleaseRunning;
+  const isResult = status === "succeeded" || status === "failed";
+  const generatedAt = Date.parse(updatedAt);
+  const remaining = Number.isFinite(generatedAt)
+    ? Math.min(60_000, generatedAt + 60_000 - Date.now())
+    : 60_000;
+  stableReleaseNoticeKey = isResult && updatedAt ? JSON.stringify([status, updatedAt]) : "";
+  const dismissed = stableReleaseNoticeKey && sessionStorage.getItem(stableReleaseStorageKey) === stableReleaseNoticeKey;
+  const visible = status !== "idle" && (!isResult || (remaining > 0 && !dismissed));
+  stableReleaseDismiss.hidden = !isResult;
+  stableReleasePanel.classList.toggle("hidden", !visible);
+  $("#stableReleaseMessage").textContent = visible ? message || "" : "";
+  if (visible && isResult) stableReleaseExpiry = window.setTimeout(hideStableRelease, remaining);
 }
 
 async function refreshStableRelease() {
   window.clearTimeout(stableReleasePoll);
   try {
     const release = await api("/api/stable-release");
-    displayStableRelease(release.status, release.message);
+    displayStableRelease(release.status, release.message, release.updatedAt);
   } catch {
     if (stableReleaseRunning) displayStableRelease("running", "等待工作台服务恢复，更新仍在执行。");
   }
@@ -4439,7 +4597,7 @@ bindRequestClick(stableReleaseButton, async () => {
   displayStableRelease("running", "正在启动稳定版更新…");
   try {
     const release = await api("/api/stable-release", { method: "POST", body: "{}" });
-    displayStableRelease(release.status, release.message);
+    displayStableRelease(release.status, release.message, release.updatedAt);
     if (stableReleaseRunning) void refreshStableRelease();
   } catch (error) {
     displayStableRelease("failed", error.message);
@@ -4474,33 +4632,31 @@ settingsDialog.querySelector(".settings-menu").addEventListener("click", (event)
   });
 });
 
-$("#newTask").addEventListener("click", () => $("#createDialog").showModal());
+$("#newTask").addEventListener("click", () => openCreateTask());
 $("#cancelCreate").addEventListener("click", () => $("#createDialog").close());
-$("#emptyNew").addEventListener("click", () => {
-  $("#createDialog").showModal();
+$("#emptyNew").addEventListener("click", () => openCreateTask());
+bindRequestClick($("#backToTasks"), () => navigate(state.filter === "archived" ? "#/archives" : "#/tasks"));
+document.addEventListener("click", (event) => {
+  const link = event.target.closest?.("a[data-page-link]");
+  if (!link || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  void navigate(link.hash);
 });
-bindRequestClick($("#backToTasks"), () => {
-  state.pendingCreation = null;
-  state.historyPhase = null;
-  stopConversationStream();
-  setModelMenuOpen(false);
-  document.body.classList.remove("workspace-active");
-  gitExplorer.setTask(null);
-  $("#workspacePage").classList.add("hidden"); $("#listPage").classList.remove("hidden");
-  $("#pageTitle").textContent = "开发工作流"; state.selected = null; state.draft = ""; state.approvalDraft = "";
-  renderRows();
-  return refreshTasks();
+window.addEventListener("hashchange", () => {
+  if (activeRouteHash !== location.hash) void renderRoute();
 });
-$("#filters").addEventListener("click", (event) => {
-  const button = event.target.closest("[data-filter]"); if (!button) return;
-  const enteringArchive = state.filter !== "archived" && button.dataset.filter === "archived";
-  state.filter = button.dataset.filter;
-  if (enteringArchive) void refreshArchiveGroups().catch((error) => {
-    $("#globalError").textContent = error.message;
-    $("#globalError").classList.remove("hidden");
-  });
-  document.querySelectorAll(".filter").forEach((item) => item.classList.toggle("active", item === button));
+$("#taskStatusFilter").addEventListener("change", (event) => {
+  activeTaskFilter = state.filter = event.target.value;
   renderRows();
+});
+function searchTasks() {
+  state.taskPagesByFilter.delete(taskPageKey());
+  renderRows();
+}
+$("#taskNameSearch").addEventListener("input", searchTasks);
+$("#taskListFilters").addEventListener("submit", (event) => {
+  event.preventDefault();
+  searchTasks();
 });
 
 function renderPendingCreation(data, startedAt) {
@@ -4544,8 +4700,11 @@ $("#createForm").addEventListener("submit", (event) => {
   void runButtonRequest(button, async () => {
     errorBox.classList.add("hidden");
     const images = [...createAttachments];
+    const requirementId = originatingRequirementID;
+    if (requirementId) data.requirementId = requirementId;
     if (images.length) data.images = images.map((image) => image.dataURL);
     const creation = { startedAt: new Date().toISOString() };
+    state.filter = activeTaskFilter;
     state.pendingCreation = creation;
     $("#createDialog").close();
     stopConversationStream();
@@ -4562,11 +4721,17 @@ $("#createForm").addEventListener("submit", (event) => {
         void refreshTasks();
         return;
       }
+      const taskHash = "#/tasks/" + encodeURIComponent(task.id);
+      if (!location.hash) history.replaceState(null, "", "#/tasks");
+      history.pushState(null, "", taskHash);
+      activeRouteHash = taskHash;
       form.reset();
+      originatingRequirementID = "";
       createAttachments.length = 0;
       renderCreateAttachments();
       state.selected = task;
-      state.conversation[0].createdAt = task.createdAt;
+      state.conversation = initialConversation(task, state.conversation[0]);
+      if (state.conversation[0]) state.conversation[0].createdAt = task.createdAt;
       state.activeStreamMessage = null;
       state.attachments = [];
       state.draft = "";
@@ -4583,7 +4748,19 @@ $("#createForm").addEventListener("submit", (event) => {
       void refreshTasks();
     } catch (error) {
       if (state.pendingCreation !== creation) return;
-      $("#backToTasks").click();
+      if (requirementId) {
+        try {
+          const item = await api("/api/requirements/detail?" + new URLSearchParams({ requirementId }));
+          if (state.pendingCreation !== creation) return;
+          if (item.taskId) {
+            await openTask(item.taskId);
+            return;
+          }
+        } catch {
+          if (state.pendingCreation !== creation) return;
+        }
+      }
+      void renderRoute();
       errorBox.textContent = error.message;
       errorBox.classList.remove("hidden");
       $("#createDialog").showModal();
@@ -4657,6 +4834,6 @@ deploymentLogDialog.addEventListener("close", () => {
   window.clearInterval(deploymentLogView?.timer);
   deploymentLogView = null;
 });
-refreshTasks();
+void renderRoute();
 refreshStatus();
 
