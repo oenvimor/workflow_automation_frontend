@@ -511,7 +511,7 @@ function conversationHTML(conversation = state.conversation, historical = false)
   for (const item of messages) {
     const { message, text } = item;
     if (message.role === "system" && text === "工作台自动续跑开发") continue;
-    if (!text && !message.streaming && !message.steps?.length && !message.images?.length && !message.imagePreviews?.length && !message.documents?.length && !message.activities?.length && message.elapsedSeconds == null) continue;
+    if (!text && !message.failure && !message.streaming && !message.steps?.length && !message.images?.length && !message.imagePreviews?.length && !message.documents?.length && !message.activities?.length && message.elapsedSeconds == null) continue;
     const previous = grouped.at(-1);
     if (message.role === "codex" && previous?.message.role === "codex") {
       const parts = text.startsWith(previous.text) ? text : previous.text.endsWith(text) ? previous.text : [previous.text, text].filter(Boolean).join("\n\n");
@@ -519,7 +519,7 @@ function conversationHTML(conversation = state.conversation, historical = false)
       previous.text = replyTextWithoutProgress(parts, [...(previous.message.activities || []), ...(message.activities || [])]);
       const prior = previous.message;
       previous.message = {
-        ...message, steps: [...steps.values()], liveSteps: message.steps || [],
+        ...message, failure: message.failure || prior.failure, steps: [...steps.values()], liveSteps: message.steps || [],
         activities: [...(prior.activities || []), ...(message.activities || [])],
         priorElapsedSeconds: prior.elapsedSeconds,
         elapsedSeconds: message.streaming || (prior.elapsedSeconds == null && message.elapsedSeconds == null)
@@ -530,11 +530,12 @@ function conversationHTML(conversation = state.conversation, historical = false)
     }
   }
   const replies = grouped
-    .filter(({ message, text }) => text || message.images?.length || message.imagePreviews?.length || message.documents?.length || message.streaming || message.steps?.length || message.activities?.length || message.elapsedSeconds != null)
+    .filter(({ message, text }) => text || message.failure || message.images?.length || message.imagePreviews?.length || message.documents?.length || message.streaming || message.steps?.length || message.activities?.length || message.elapsedSeconds != null)
     .map(({ message, text }) => message.role === "system" ? `<div class="conversation-notice" role="status">${escapeHTML(text)}</div>` : `<div class="conversation-entry ${message.role === "user" ? "user" : "codex"}">
     ${message.role === "codex" ? reconnectHTML(message.reconnect) + executionCommandsHTML(message, message.streaming) : ""}
     <div class="conversation-message ${message.role === "user" ? "user" : "codex"}">
       ${text && (!message.streaming || message.finalAnswer) ? `<div class="conversation-text">${renderMarkdown(text)}</div>` : ""}${conversationImagesHTML(message)}${conversationDocumentsHTML(message)}
+      ${message.failure ? `<div class="form-error" role="status">${message.failure === "usage_limit" ? "本轮失败：Codex 返回用量受限" : "Codex 本轮执行失败"}</div>` : ""}
     </div>${conversationFooterHTML(message, text)}
   </div>`).join("");
   return historical ? replies : replies + userInputHTML();
@@ -613,8 +614,6 @@ function userInputHTML() {
 
 function renderConversation(forceBottom = false, restoredTop = null) {
   updateSendButton();
-  const revisionSubmit = $("#submitDevelopmentRevision");
-  if (revisionSubmit) revisionSubmit.disabled = state.sendingMessage || state.codexRestarting || Boolean(state.pendingUserInput);
   const riskConfirm = $('.task-results [data-approval="confirm"]');
   if (riskConfirm) riskConfirm.disabled = state.sendingMessage || state.codexRestarting || isCodexActive();
   const mode = $("#codexWorkMode");
@@ -653,8 +652,6 @@ function renderConversation(forceBottom = false, restoredTop = null) {
   list.querySelectorAll("[data-plan-approval]").forEach((button) => {
     bindRequestClick(button, () => sendApproval(button.dataset.planApproval), `${state.selected.id}:plan:${button.dataset.planApproval}`);
   });
-  const messageInput = $("#messageInput");
-  if (messageInput) messageInput.disabled = isStartingDevelopment() || (messageInput.dataset.phaseGated === "true" && !isCodexActive()) || Boolean(state.pendingUserInput);
   const userInputForm = list.querySelector("#userInputForm");
   const userInputButton = userInputForm?.querySelector('button[type="submit"]');
   trackRequestButton(userInputButton, `${state.selected.id}:user-input`);
@@ -783,16 +780,18 @@ function startConversationStream(taskID) {
         lastMessage.startedAt ||= update.startedAt || (!update.completed ? messageTime : undefined);
         lastMessage.activities = update.activities || lastMessage.activities;
         lastMessage.reconnect = update.reconnect;
+        if (update.failure) lastMessage.failure = update.failure;
         if (update.completed && lastMessage.startedAt) lastMessage.elapsedSeconds ??= turnElapsed(lastMessage.startedAt, new Date(messageTime).getTime());
         if (update.createdAt && (update.completed || !lastMessage.createdAt)) lastMessage.createdAt = update.createdAt;
         lastMessage.steps = update.steps || lastMessage.steps || [];
         state.activeStreamMessage = update.completed ? null : lastMessage;
-      } else if (visibleText || update.steps?.length || update.activities?.length || update.startedAt || !update.completed) {
+      } else if (visibleText || update.failure || update.steps?.length || update.activities?.length || update.startedAt || !update.completed) {
         state.activeStreamMessage = {
           role: "codex",
           createdAt: messageTime,
           text: visibleText,
           rawText: update.text || "",
+          failure: update.failure,
           steps: update.steps || [],
           activities: update.activities || [],
           reconnect: update.reconnect,
@@ -870,12 +869,13 @@ function startConversationStream(taskID) {
       state.stoppingTaskID = null;
       state.pendingUserInput = null;
       state.answeringUserInput = false;
-      if (!state.activeStreamMessage && visibleStreamText(update.text || "")) {
+      if (!state.activeStreamMessage && (update.failure || visibleStreamText(update.text || ""))) {
         state.activeStreamMessage = { role: "codex", createdAt: messageTime };
         state.conversation.push(state.activeStreamMessage);
       }
       if (state.activeStreamMessage) {
         state.activeStreamMessage.createdAt = messageTime;
+        state.activeStreamMessage.failure = update.failure;
         state.activeStreamMessage.streaming = false;
         state.activeStreamMessage.reconnect = null;
         if (state.activeStreamMessage.startedAt) state.activeStreamMessage.elapsedSeconds = turnElapsed(state.activeStreamMessage.startedAt, new Date(messageTime).getTime());
@@ -917,11 +917,29 @@ function isStartingDevelopment() {
   return state.startingDevelopmentTaskID === state.selected?.id && !isCodexActive() && state.selected?.status !== "codex_error";
 }
 
+function shouldStopCodex() {
+  return isCodexActive() && (conversationUsageBlocked() || (!$("#messageInput")?.value.trim() && !state.attachments.length));
+}
+
 function updateSendButton() {
+  const blocked = conversationUsageBlocked();
+  const active = isCodexActive();
+  const messageInput = $("#messageInput");
+  if (messageInput) messageInput.disabled = blocked || isStartingDevelopment() || (messageInput.dataset.phaseGated === "true" && !active) || Boolean(state.pendingUserInput);
+  const revisionInput = $("#developmentRevisionInput");
+  if (revisionInput) revisionInput.disabled = blocked;
+  const revisionSubmit = $("#submitDevelopmentRevision");
+  if (revisionSubmit) revisionSubmit.disabled = blocked || state.sendingMessage || state.codexRestarting || Boolean(state.pendingUserInput);
   const button = $("#sendMessage");
   if (!button) return;
-  const active = isCodexActive();
-  if (state.codexRestarting) {
+  if (blocked && !active) {
+    button.disabled = true;
+    button.textContent = "↑";
+    button.setAttribute("aria-label", usageLimitMessage);
+    button.title = usageLimitMessage;
+    return;
+  }
+  if (!blocked && state.codexRestarting) {
     button.disabled = true;
     button.textContent = "↑";
     button.setAttribute("aria-label", "Codex 服务正在重新启动");
@@ -934,14 +952,14 @@ function updateSendButton() {
     button.title = "正在启动 Codex 开发会话";
     return;
   }
-  if (state.sendingMessage) {
+  if (!blocked && state.sendingMessage) {
     button.disabled = true;
     button.textContent = "↑";
     button.setAttribute("aria-label", state.codexRestarting ? "正在恢复 Codex 会话" : "正在连接 Codex");
     button.title = state.codexRestarting ? "正在恢复 Codex 会话，消息已提交" : "消息已提交，正在等待 Codex 开始处理";
     return;
   }
-  if (active && !$("#messageInput")?.value.trim() && !state.attachments.length) {
+  if (shouldStopCodex()) {
     button.disabled = state.stoppingTaskID === state.selected?.id;
     button.innerHTML = '<span class="stop-icon" aria-hidden="true"></span>';
     button.setAttribute("aria-label", button.disabled ? "正在终止 Codex" : "终止 Codex 执行");
@@ -1933,14 +1951,24 @@ function rateWindowHTML(title, fallbackLabel, window) {
   return `<div class="quota-window"><div class="quota-window-head"><strong>${escapeHTML(title)}</strong><span class="quota-meta">${escapeHTML(duration)}${reset !== "—" ? ` · 重置 ${escapeHTML(reset)}` : ""}</span></div><div class="quota-bar"><span class="quota-bar-fill ${quotaBarClass(used)}" style="width:${used}%"></span></div><div class="quota-used">已用 ${used}%</div></div>`;
 }
 
+function accountQuotaStatus(limits) {
+  const snapshot = limits?.rateLimits;
+  if (!snapshot) return "unknown";
+  if (limits.ordinaryUsageAllowed === false || snapshot.rateLimitReachedType === "rate_limit_reached") return "blocked";
+  if (limits.ordinaryUsageAllowed === true) return "available";
+
+  const usage = [snapshot.primary?.usedPercent, snapshot.secondary?.usedPercent].filter(Number.isFinite);
+  if (usage.some((percent) => percent >= 100)) return "blocked";
+  return usage.length ? "available" : "unknown";
+}
+
 function rateLimitsHTML(limits) {
   const snapshot = limits?.rateLimits;
   if (!snapshot) return '<div class="usage-empty">暂无配额数据</div>';
-  const allowed = limits.ordinaryUsageAllowed;
-  const reached = allowed === false || snapshot.rateLimitReachedType === "rate_limit_reached";
-  const status = allowed === null
+  const quota = accountQuotaStatus(limits);
+  const status = quota === "unknown"
     ? '<span class="quota-status unknown">额度状态未知</span>'
-    : reached
+    : quota === "blocked"
       ? '<span class="quota-status blocked">已触达限流</span>'
       : '<span class="quota-status ok">额度正常</span>';
   const resets = limits.rateLimitResetCredits?.availableCount
@@ -2043,17 +2071,21 @@ function renderSidebarQuota() {
 const usageLimitMessage = "已达到用量上限";
 const sendUsageLimits = new Set();
 
+function conversationUsageBlocked() {
+  return accountQuotaStatus(accountLimits) === "blocked" || sendUsageLimits.has(state.selected?.id);
+}
+
 function renderConversationUsageNotice() {
   const notice = $("#conversationUsageNotice");
   if (!notice) return;
   const task = state.selected;
-  const snapshot = accountLimits?.rateLimits;
-  const accountBlocked = accountLimits?.ordinaryUsageAllowed === false ||
-    snapshot?.rateLimitReachedType === "rate_limit_reached" ||
-    [snapshot?.primary, snapshot?.secondary].some(window => window?.usedPercent >= 100);
-  const lastError = task?.events?.findLast(event => event.kind === "error");
-  const turnBlocked = task?.status === "codex_error" && lastError?.message === usageLimitMessage;
-  notice.hidden = !(accountBlocked || turnBlocked || sendUsageLimits.has(task?.id));
+  const quota = accountQuotaStatus(accountLimits);
+  const lastError = task?.events?.find((event) => event.kind === "error");
+  const lastTurnHitLimit = task?.status === "codex_error" && lastError?.message === usageLimitMessage;
+  const blocked = conversationUsageBlocked();
+  notice.hidden = !(blocked || (quota === "unknown" && lastTurnHitLimit));
+  notice.closest(".conversation-panel")?.toggleAttribute("data-usage-blocked", blocked);
+  updateSendButton();
 }
 
 function renderAccountUsage() {
@@ -2088,7 +2120,7 @@ async function readAccountUsage() {
     ]);
     if (limits.status === "fulfilled") {
       accountLimits = limits.value;
-      if (accountLimits?.ordinaryUsageAllowed === true) sendUsageLimits.clear();
+      if (accountQuotaStatus(accountLimits) === "available") sendUsageLimits.clear();
     } else usageRequestFailures.push("配额");
     if (usage.status === "fulfilled") accountUsage = usage.value;
     else usageRequestFailures.push("用量");
@@ -2099,9 +2131,34 @@ async function readAccountUsage() {
   }
 }
 
+let codexReloadStatusTimer;
+async function reloadCodex() {
+  clearTimeout(codexReloadStatusTimer);
+  const status = $("#codexReloadStatus");
+  status.textContent = "正在重启 Codex 服务…";
+  try {
+    await api("/api/codex/reload", { method: "POST" });
+  } catch (error) {
+    status.textContent = /active turn/i.test(error.message)
+      ? "Codex 有任务正在执行，请等本轮结束后重启。"
+      : `重启失败：${error.message}`;
+    return;
+  }
+
+  // A request started before the restart can still return the previous quota.
+  await usageRefreshTask;
+  await Promise.all([refreshStatus(), loadCodexModels(), refreshAccountUsage()]);
+  if (usageRequestFailures.includes("配额")) {
+    status.textContent = "Codex 已重启，配额刷新失败。";
+    return;
+  }
+  status.textContent = "Codex 已重启，配额已刷新。";
+  codexReloadStatusTimer = setTimeout(() => { status.textContent = ""; }, 2000);
+}
+
 function openUsageDialog() {
   $("#usageDialog").showModal();
-  renderAccountUsage();
+  void refreshAccountUsage();
 }
 
 function runtimeEventIcon(event) {
@@ -3297,7 +3354,7 @@ function renderWorkspace({ entering = false } = {}) {
     button.innerHTML = `<span aria-hidden="true">${active ? "⚡" : "◷"}</span><span>${active ? "快速" : "普通"}</span>`;
   });
   const sendButton = $("#sendMessage");
-  bindRequestClick(sendButton, () => isCodexActive() && !$("#messageInput")?.value.trim() && !state.attachments.length ? stopCodex() : sendMessage(), `${task.id}:send-message`);
+  bindRequestClick(sendButton, () => shouldStopCodex() ? stopCodex() : sendMessage(), `${task.id}:send-message`);
   $("#chooseAttachments")?.addEventListener("click", () => $("#fileInput")?.click());
   const addMessageAttachments = async (files) => {
     const added = await readAttachments(files, () => state.attachments.length, true);
@@ -3451,6 +3508,7 @@ function renderWorkspace({ entering = false } = {}) {
 }
 
 async function sendMessage({ revision = false } = {}) {
+  if (conversationUsageBlocked()) return;
   if (state.codexRestarting || state.sendingMessage || state.pendingUserInput || isStartingDevelopment()) return;
   const input = $(revision ? "#developmentRevisionInput" : "#messageInput");
   if (!input || input.disabled) return;
@@ -3577,9 +3635,10 @@ async function sendMessage({ revision = false } = {}) {
       if (restoredInput) restoredInput.value = draft;
       updateSendButton();
     }
-    if (/usage limit|usage_limit_reached/i.test(error.message)) {
+    if (/usage limit|usage_limit_(?:reached|exceeded)/i.test(error.message)) {
       sendUsageLimits.add(taskID);
       renderConversationUsageNotice();
+      void refreshAccountUsage();
     } else {
       alert(error.message);
     }
@@ -4543,10 +4602,14 @@ document.addEventListener("click", (event) => {
   const resetDetails = $("#sidebarResetCredits[open]");
   if (resetDetails && !resetDetails.contains(event.target)) resetDetails.open = false;
 });
+bindRequestClick($("#reloadCodex"), reloadCodex);
 $("#openUsage").addEventListener("click", openUsageDialog);
 bindRequestClick($("#refreshUsage"), refreshAccountUsage);
 refreshAccountUsage();
 window.setInterval(refreshAccountUsage, usageRefreshIntervalMs);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) void refreshAccountUsage();
+});
 window.setInterval(() => {
   if ($("#usageDialog").open) renderAccountUsage();
   else renderSidebarQuota();

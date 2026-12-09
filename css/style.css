@@ -48,6 +48,9 @@ button:focus-visible, input:is([type="checkbox"], [type="radio"]):focus-visible,
 .connection i.warn { background: #d89424; box-shadow: 0 0 0 3px #fff4df; }
 .connection i.fail { background: #c74a4a; box-shadow: 0 0 0 3px #fdecec; }
 .connection .muted { background: #b1b6c0; box-shadow: 0 0 0 3px #f0f1f3; }
+.codex-reload-status { color: var(--muted); font-size: 11px; }
+.codex-reload-status:empty { display: none; }
+
 .user-chip { display: flex; align-items: center; gap: 9px; margin-top: 18px; border-top: 1px solid var(--line); padding: 16px 5px 0; color: #5a6271; font-size: 12px; }
 .avatar { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: #f0edff; color: #5a4cdc; font-weight: 700; }
 .more { margin-left: auto; color: #8c93a1; font-size: 18px; }
@@ -249,6 +252,7 @@ button.primary[data-request-pending]::after, #sendMessage[data-request-pending]:
 .conversation-images img { display: block; max-width: min(220px, 100%); max-height: 160px; object-fit: contain; border-radius: 6px; }
 .conversation-activity { flex: none; color: var(--muted); font-size: 11px; }
 .codex-activity { display: inline-flex; max-width: 100%; align-items: center; gap: 7px; min-height: 22px; color: #77718e; font-size: 11px; }
+.conversation-panel[data-usage-blocked] .codex-activity { display: none; }
 .activity-orb { flex: none; width: 7px; height: 7px; border-radius: 50%; background: #6957f5; box-shadow: 0 0 0 3px #6957f51c; animation: activity-pulse 1.3s ease-in-out infinite; }
 .activity-label { min-width: 0; overflow-wrap: anywhere; animation: activity-fade 1.7s ease-in-out infinite; }
 .activity-dots { flex: none; display: inline-flex; gap: 2px; padding-left: 1px; }
