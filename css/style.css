@@ -1356,12 +1356,13 @@ a.phase-step:hover .phase-label, a.phase-step:focus-visible .phase-label { color
     var(--task-column-title, minmax(170px, 1.75fr))
     var(--task-column-priority, minmax(72px, .65fr))
     var(--task-column-requirement-status, minmax(96px, .9fr))
-    var(--task-column-due, minmax(94px, .8fr))
+    var(--task-column-due, minmax(130px, 1fr))
     var(--task-column-time, minmax(78px, .65fr))
-    150px;
+    var(--task-column-progress, minmax(126px, 1fr))
+    190px;
 }
 .requirement-table :is(.table-head, #requirementRows) {
-  min-width: calc(var(--task-table-min-width, 566px) + 158px);
+  min-width: calc(var(--task-table-min-width, 736px) + 198px);
 }
 .requirement-table .task-name { color: inherit; text-decoration: none; }
 .requirement-table .task-name:hover { color: var(--brand); }
@@ -1370,27 +1371,266 @@ a.phase-step:hover .phase-label, a.phase-step:focus-visible .phase-label { color
 .requirement-detail a { color: inherit; text-underline-offset: 3px; }
 .requirement-detail a:hover { text-decoration-thickness: 2px; }
 #retryRequirementList { margin-inline-start: 8px; }
-#requirementDetailView { padding-top: 16px; }
-#requirementDetailView > a { display: inline-block; margin-bottom: 12px; }
-.requirement-detail { padding: clamp(14px, 3vw, 24px); }
-.requirement-detail h2 { margin: 0; overflow-wrap: anywhere; }
-.requirement-detail dl {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 8px 14px;
-  padding: 0 0 16px;
+.requirement-task-progress { display: grid; justify-items: start; gap: 4px; }
+dialog.requirement-detail-dialog, dialog.requirement-editor-dialog {
+  width: min(900px, calc(100vw - 28px));
+}
+.requirement-detail-dialog { padding: clamp(16px, 3vw, 26px); }
+.requirement-dialog-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 13px;
+}
+#requirementDetailCard { --requirement-label-width: clamp(104px, 24%, 190px); }
+.requirement-record-meta {
+  margin: 0 0 14px;
+  padding: 0 0 12px;
   border-bottom: 1px solid var(--line);
 }
-.requirement-detail dt { color: var(--muted); }
-.requirement-detail dd { margin: 0; overflow-wrap: anywhere; }
-.requirement-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+.requirement-detail-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px 12px;
+}
+:root body #closeRequirementDetail {
+  background: none;
+  box-shadow: none;
+  border: 0;
+  color: var(--muted);
+  font-size: 24px;
+  line-height: 1;
+}
+:root body #closeRequirementDetail:hover { color: var(--ink); }
+.requirement-inline-form { padding: 0; }
+.requirement-inline-form .modal-head:has(h2[hidden]) { display: none; }
+.requirement-inline-form .requirement-title-field { margin: 18px 0 10px; }
+.requirement-inline-form .requirement-title-field label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.requirement-inline-form .requirement-title-field input {
+  height: 48px;
+  margin: 0;
+  padding: 6px 8px;
+  font-size: 24px;
+  font-weight: 700;
+}
+.requirement-inline-form .requirement-field-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  margin: 0 0 15px;
+}
+.requirement-inline-form .requirement-field-grid .requirement-field {
+  display: grid;
+  grid-template-columns: var(--requirement-label-width) minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+}
+.requirement-field-grid label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+}
+.requirement-field-grid label svg {
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.requirement-inline-form .requirement-field-grid label { color: var(--muted); font-weight: 500; }
+.requirement-inline-form .requirement-field-grid :is(input, select) { margin: 0; }
+:root body :is(button, div).requirement-field-value {
+  width: 100%;
+  min-height: 38px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  padding: 7px 8px;
+  background: transparent;
+  box-shadow: none;
+  color: inherit;
+  font: inherit;
+  overflow-wrap: anywhere;
+  text-align: start;
+  cursor: text;
+}
+:root body :is(button, div).requirement-field-value:is(:hover, :focus-visible) {
+  background: var(--surface-muted);
+}
+:root body .requirement-title-field .requirement-field-value {
+  min-height: 48px;
+  font-size: 24px;
+  font-weight: 700;
+}
+.requirement-inline-form [data-requirement-field="body"] {
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+@media (max-width: 480px) {
+  #requirementDetailCard { --requirement-label-width: 104px; }
+  .requirement-inline-form .requirement-field-grid .requirement-field { gap: 4px; }
+}
+.requirement-content { overflow-wrap: anywhere; min-width: 0; }
+.requirement-content .image-preview-button { display: inline-block; vertical-align: middle; }
+.requirement-content img { display: block; max-width: min(100%, 420px); max-height: 340px; object-fit: contain; }
 .requirement-form { padding: 22px; }
 .requirement-form-fields {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px 14px;
 }
-.requirement-form-fields select, .requirement-form-fields input { width: 100%; }
+.requirement-form-fields :is(select, input) {
+  width: 100%;
+  min-width: 0;
+  height: 38px;
+}
+.requirement-editor {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  overflow: hidden;
+}
+.requirement-editor-menu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: 5px;
+  width: min(232px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  overflow: auto;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  box-shadow: 0 12px 32px rgb(20 19 42 / 18%);
+}
+:root body .requirement-editor-menu button {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  box-shadow: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+:root body .requirement-editor-menu button:enabled:is(:hover, :focus-visible) {
+  background: var(--surface-muted);
+}
+:root body .requirement-editor-menu button:disabled {
+  opacity: .45;
+  cursor: default;
+}
+.requirement-editor-menu hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 4px 2px;
+}
+.requirement-editor-menu kbd { font-size: 11px; opacity: .7; }
+.requirement-editor-message { margin: 8px 14px; font-size: 12px; }
+.requirement-editable {
+  min-height: 215px;
+  max-height: 55vh;
+  overflow: auto;
+  padding: 14px;
+  white-space: pre-wrap;
+}
+.requirement-inline-form .requirement-editable { min-height: 90px; max-height: none; overflow: visible; }
+.requirement-inline-form .requirement-editor {
+  transition: background-color 160ms ease;
+}
+.requirement-inline-form .requirement-editor:has(.requirement-editable[contenteditable="true"]) {
+  background-color: color-mix(in srgb, var(--brand) 5%, var(--surface));
+}
+.requirement-editable[contenteditable="true"]:focus { outline: none; }
+.requirement-editable[contenteditable="false"] { cursor: text; }
+.requirement-editable:empty::before { content: attr(data-placeholder); color: var(--muted); pointer-events: none; }
+.requirement-editable[contenteditable="false"]:empty::before { content: "未填写"; }
+.requirement-editable .markdown-table :is(td, th) {
+  min-width: 68px;
+  height: calc(1lh + 14px);
+}
+.requirement-content img[style] { max-width: 100%; max-height: none; }
+.requirement-editor-picture {
+  display: inline-block;
+  max-width: 100%;
+  min-width: 18px;
+  min-height: 18px;
+  vertical-align: middle;
+}
+.requirement-picture-frame {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: middle;
+}
+.requirement-editor-picture img { max-width: 100%; max-height: none; }
+.requirement-editor-picture[data-image-preview] { cursor: zoom-in; }
+.requirement-editable[contenteditable="true"] :is(td, th) .requirement-editor-picture { cursor: text; }
+.requirement-content :is(td, th):has(img[data-requirement-image-id]) {
+  min-width: min(34vw, 280px);
+}
+.requirement-content :is(td, th) .requirement-editor-picture {
+  display: block;
+  width: 100%;
+  contain: inline-size;
+  margin-block: 5px;
+}
+.requirement-content :is(td, th) img[data-requirement-image-id] {
+  max-width: min(100%, 360px);
+  max-height: none;
+  height: auto;
+}
+.requirement-content :is(td, th) img[data-requirement-image-id][style] { max-width: 100%; }
+:root body button.requirement-image-resize {
+  position: absolute;
+  inset: auto 0 0 auto;
+  width: 15px;
+  height: 15px;
+  padding: 0;
+  border: 1px solid var(--surface);
+  border-radius: 3px;
+  background: var(--brand);
+  box-shadow: none;
+  cursor: ew-resize;
+  touch-action: none;
+  opacity: 0;
+}
+.requirement-editor-picture:hover .requirement-image-resize,
+.requirement-editor-picture:focus-within .requirement-image-resize,
+.requirement-editor-picture:has(.requirement-image-resize:active) .requirement-image-resize { opacity: 1; }
+.requirement-priority {
+  display: inline-block;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 650;
+}
+.priority-high { background: var(--red-bg); color: var(--red); }
+.priority-normal { background: var(--amber-bg); color: var(--amber); }
+.priority-low { background: var(--brand-soft); color: var(--brand); }
+:root body button#cancelRequirement {
+  background: var(--surface);
+  box-shadow: none;
+  transform: none;
+}
+:root body button#cancelRequirement:hover { background: var(--surface-muted); }
 
 @media (max-width: 800px) {
   :root body .workbench-nav :is(.workbench-nav-heading, a) {
@@ -1413,7 +1653,7 @@ a.phase-step:hover .phase-label, a.phase-step:focus-visible .phase-label { color
 }
 
 .requirement-form-fields select {
-  min-height: 34px;
+  min-height: 38px;
   padding: 6px 9px;
   border: 1px solid var(--line);
   border-radius: 7px;

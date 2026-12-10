@@ -1,3 +1,4 @@
+import { requirementTaskContent } from "./requirement-content.js";
 import { requirementViews } from "./requirements.js";
 import { codeBlock, copyButton } from "./copy.js";
 import { createGitExplorer } from "./git.js";
@@ -1405,7 +1406,7 @@ function setupColumnResizing(table, storageKey, defaults) {
   }).observe(table);
 }
 setupColumnResizing($("#listPage .task-table"), "workflow.taskColumns", [170, 145, 84, 86, 82, 78]);
-setupColumnResizing($("#requirementTable"), "workflow.requirementColumns", [170, 72, 96, 94, 78]);
+setupColumnResizing($("#requirementTable"), "workflow.requirementColumns", [170, 72, 96, 130, 78, 126]);
 
 function taskPageKey() {
   return state.filter === "archived" ? `archived:${state.archiveGroupFilter}` : state.filter;
@@ -1871,7 +1872,11 @@ function renderRoute() {
   if ($("#createDialog").open) $("#createDialog").close();
   const [, section, id] = location.hash.match(/^#\/(tasks|archives|requirements)(?:\/([A-Za-z0-9_-]+))?$/) || [];
   if (section === "requirements") {
-    setPage("requirementsPage", id ? "需求详情" : "需求列表");
+    setPage("requirementsPage", "需求列表");
+    if (id) {
+      activeRouteHash = "#/requirements";
+      history.replaceState(null, "", activeRouteHash);
+    }
     $("#globalError").classList.add("hidden");
     return requirements.show(id);
   }
@@ -1901,12 +1906,17 @@ function openCreateTask(item) {
   }
   originatingRequirementID = item?.id || "";
   $("#formError").classList.add("hidden");
-  if (item) form.elements.requirement.value = item.title + "\n\n" + item.body;
+  if (item) {
+    const content = requirementTaskContent(item);
+    form.elements.requirement.value = content.text;
+    createAttachments.push(...content.images);
+    renderCreateAttachments();
+  }
   dialog.showModal();
 }
 
 const requirements = requirementViews({
-  api, navigate, createTask: openCreateTask, positionLiquidSelection, renderNumberedPages, timeAgo,
+  api, createTask: openCreateTask, positionLiquidSelection, renderNumberedPages, timeAgo, renderMarkdown, readAttachments,
   describeTask(item) {
     const phase = phaseLabels[displayPhase(item.taskPhase)] || item.taskPhase;
     const status = item.taskStatus || item.taskArchived

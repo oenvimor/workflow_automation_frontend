@@ -65,6 +65,7 @@
             <div class="task-column-heading">需求状态<span class="task-column-resize" data-task-column="requirement-status" role="separator" tabindex="0" aria-label="调整需求状态列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div>
             <div class="task-column-heading">截止日期<span class="task-column-resize" data-task-column="due" role="separator" tabindex="0" aria-label="调整截止日期列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div>
             <div class="task-column-heading">创建时间<span class="task-column-resize" data-task-column="time" role="separator" tabindex="0" aria-label="调整创建时间列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div>
+            <div class="task-column-heading">任务状态<span class="task-column-resize" data-task-column="progress" role="separator" tabindex="0" aria-label="调整任务状态列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div>
             <div class="task-column-heading">操作</div>
           </div>
           <div id="requirementRows"></div>
@@ -80,30 +81,56 @@
           <div id="requirementPages" class="task-pages"></div>
         </nav>
       </div>
-      <div id="requirementDetailView" hidden>
-        <a class="back-link" href="#/requirements" data-page-link>← 所有需求</a>
-        <div id="requirementDetailStatus" class="requirement-message" role="status"></div>
-        <button class="button" type="button" id="retryRequirementDetail" hidden>重试</button>
-        <article id="requirementDetailCard" class="card requirement-detail" hidden></article>
-      </div>
     </section>
     <section id="workspacePage" class="hidden"><button class="back-link" id="backToTasks">← 所有任务</button><div id="workspace"></div></section>
   </main>
 </div>
-  <dialog id="requirementDialog" aria-labelledby="requirementDialogTitle">
+  <dialog id="requirementDetailView" class="requirement-detail-dialog" aria-label="需求详情">
+    <div class="requirement-dialog-top"><strong>需求详情</strong><button type="button" id="closeRequirementDetail" class="icon-button" aria-label="关闭需求详情">×</button></div>
+    <div id="requirementDetailStatus" class="requirement-message" role="status"></div>
+    <button class="button" type="button" id="retryRequirementDetail" hidden>重试</button>
+    <article id="requirementDetailCard" class="requirement-detail" hidden></article>
+  </dialog>
+  <dialog id="requirementDialog" class="requirement-editor-dialog" aria-labelledby="requirementDialogTitle">
     <form id="requirementForm" class="requirement-form">
-      <div class="modal-head"><h2 id="requirementDialogTitle">新建需求</h2></div>
-      <label>标题 <em>*</em><input name="title" type="text" maxlength="200" required></label>
-      <label>需求正文 <em>*</em><textarea name="body" rows="8" maxlength="50000" required></textarea></label>
-      <label>原始链接<input name="sourceUrl" type="url" maxlength="2048" placeholder="https://"></label>
-      <div class="requirement-form-fields">
-        <label>优先级<select name="priority" class="requirement-priority-select"><option value="">未设置</option><option value="high">P0</option><option value="normal">P1</option><option value="low">P2</option></select></label>
-        <label>截止日期<input name="dueDate" type="date" min="1000-01-01" max="9999-12-31"></label>
+      <div class="modal-head">
+        <h2 id="requirementDialogTitle">新建需求</h2>
+        <button type="button" class="requirement-icon-action" id="closeNewRequirement" aria-label="关闭新建需求">×</button>
       </div>
       <p id="requirementFormError" class="form-error" role="alert" hidden></p>
-      <div class="modal-actions">
-        <button id="cancelRequirement" type="button" class="button">取消</button>
-        <button class="button primary" type="submit" id="saveRequirement">保存需求</button>
+      <div class="requirement-field requirement-title-field" data-requirement-field="title">
+        <label for="requirementTitleInput">标题 <em>*</em></label>
+        <button type="button" class="requirement-field-value" aria-label="修改标题" hidden></button>
+        <input id="requirementTitleInput" name="title" type="text" maxlength="200" required>
+      </div>
+      <div class="requirement-form-fields requirement-field-grid">
+        <div class="requirement-field" data-requirement-field="sourceUrl">
+          <label for="requirementDocumentURL">原始需求文档链接</label>
+          <button type="button" class="requirement-field-value" aria-label="修改原始需求文档链接" hidden></button>
+          <input id="requirementDocumentURL" name="sourceUrl" type="url" maxlength="2048" placeholder="https://">
+        </div>
+        <div class="requirement-field" data-requirement-field="priority">
+          <label for="requirementPrioritySelect">优先级</label>
+          <button type="button" class="requirement-field-value" aria-label="修改优先级" hidden></button>
+          <select id="requirementPrioritySelect" name="priority" class="requirement-priority-select"><option value="">未设置</option><option value="high">P0</option><option value="normal">P1</option><option value="low">P2</option></select>
+        </div>
+        <div class="requirement-field" data-requirement-field="dueDate">
+          <label for="requirementDueDate">截止日期</label>
+          <button type="button" class="requirement-field-value" aria-label="修改截止日期" hidden></button>
+          <input id="requirementDueDate" name="dueDate" type="datetime-local" min="1000-01-01T00:00" max="9999-12-31T23:59" step="60">
+        </div>
+      </div>
+      <div class="requirement-field" data-requirement-field="body">
+        <label id="requirementBodyLabel">需求正文 <em>*</em></label>
+        <div class="requirement-editor">
+          <input id="requirementInlineImages" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+          <div class="requirement-editor-menu" id="requirementEditorMenu" role="menu" aria-label="正文编辑菜单" popover="manual"></div>
+          <p class="requirement-editor-message" id="requirementEditorMessage" role="status" hidden></p>
+          <div id="requirementBody" class="conversation-text requirement-content requirement-editable" contenteditable="true" tabindex="0" role="textbox" aria-labelledby="requirementBodyLabel" aria-required="true" aria-multiline="true" data-placeholder="输入或粘贴正文，右键可插入表格和图片"></div>
+        </div>
+      </div>
+      <div class="modal-actions" id="requirementCreateActions">
+        <button class="button primary" type="submit" id="saveRequirement">创建需求</button>
       </div>
     </form>
   </dialog>

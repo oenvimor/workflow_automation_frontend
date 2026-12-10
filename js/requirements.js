@@ -1,16 +1,23 @@
+import { requirementEditor } from "./requirement-content.js";
 import { runButtonRequest } from "./request-button.js";
 
 const priorityLabels = { high: "P0", normal: "P1", low: "P2" };
-const inputNames = ["title", "body", "sourceUrl", "priority", "dueDate"];
+const inputNames = ["title", "sourceUrl", "priority", "dueDate"];
+const documentLinkIcon = "M10 13a4 4 0 0 0 6 .4l4-4a4 4 0 0 0-6-6l-2 2m2 5a4 4 0 0 0-6-.4l-4 4a4 4 0 0 0 6 6l2-2";
 const timeFormat = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" });
 
-export function requirementViews({ api, navigate, createTask, describeTask, positionLiquidSelection, renderNumberedPages, timeAgo }) {
+export function requirementViews({ api, createTask, describeTask, positionLiquidSelection, renderNumberedPages, timeAgo, renderMarkdown, readAttachments }) {
   const get = (id) => document.getElementById(id);
   const listView = get("requirementsListView");
   const detailView = get("requirementDetailView");
   const dialog = get("requirementDialog");
   const form = get("requirementForm");
   const formError = get("requirementFormError");
+  const editor = requirementEditor(form, renderMarkdown, readAttachments);
+  const deadline = form.elements.dueDate;
+  deadline.addEventListener("click", () => {
+    try { deadline.showPicker?.(); } catch {}
+  });
   const deleteDialog = get("deleteRequirementDialog");
   const deleteError = get("deleteRequirementError");
   const cancelDelete = get("cancelDeleteRequirement");
@@ -21,9 +28,15 @@ export function requirementViews({ api, navigate, createTask, describeTask, posi
   const pageSizeSelect = get("requirementPageSize");
   let location;
   let request;
+  let detailRequest;
+  let detailID;
   let searchTimer;
   let renderedQuery;
   let editing;
+  let activeField;
+  let editSession;
+  let closingDetail = false;
+  const fieldsByName = new Map([...form.querySelectorAll("[data-requirement-field]")].map((field) => [field.dataset.requirementField, field]));
   let deletingID;
   const savedPageSize = Number(localStorage.getItem("workflow.requirementPageSize"));
   const pageSize = [10, 20, 50, 100].includes(savedPageSize) ? savedPageSize : 20;
@@ -74,18 +87,28 @@ export function requirementViews({ api, navigate, createTask, describeTask, posi
     return source;
   }
 
+  function documentAction(url) {
+    const source = sourceLink(url);
+    if (!source) return null;
+    const label = "打开原始需求文档";
+    source.className = "requirement-icon-action";
+    source.title = label;
+    source.setAttribute("aria-label", label);
+    source.append(actionIcon(documentLinkIcon));
+    return source;
+  }
+
   function requirementActions(item, fromList = false) {
     const actions = document.createElement("div");
     actions.className = "requirement-actions";
-    const source = fromList && sourceLink(item.sourceUrl);
-    if (source) {
-      source.className = "requirement-icon-action";
-      source.title = "打开原始链接";
-      source.setAttribute("aria-label", "打开原始链接");
-      source.append(actionIcon("m9 12 6-6a3 3 0 0 1 4 4l-8 8a5 5 0 0 1-7-7l8-8m-1 11 6-6"));
-      actions.append(source);
+    const source = documentAction(item.sourceUrl);
+    if (source) actions.append(source);
+    const remove = iconAction("删除需求", "M4 7h16M9 7V4h6v3m3 0-1 14H7L6 7m4 4v6m4-6v6", () => openDeleteDialog(item));
+    remove.classList.add("requirement-delete-icon");
+    if (item.taskId) {
+      actions.append(remove);
+      return actions;
     }
-    if (item.taskId) return actions;
 
     function withDetail(handler) {
       if (!fromList) return () => handler(item);
@@ -94,7 +117,7 @@ export function requirementViews({ api, navigate, createTask, describeTask, posi
         void runButtonRequest(button, async () => {
           try {
             const fullItem = await api(endpoint("/detail", item.id));
-            if (location !== "" || !button.isConnected || dialog.open || deleteDialog.open ||
+            if (!location || !button.isConnected || dialog.open || deleteDialog.open ||
                 document.querySelector("#createDialog").open) return;
             if (fullItem.taskId) {
               await loadList();
@@ -102,7 +125,7 @@ export function requirementViews({ api, navigate, createTask, describeTask, posi
             }
             handler(fullItem);
           } catch (error) {
-            if (location !== "" || !button.isConnected) return;
+            if (!location || !button.isConnected) return;
             get("requirementListErrorMessage").textContent = error.message;
             get("requirementListError").hidden = false;
           }
@@ -110,14 +133,17 @@ export function requirementViews({ api, navigate, createTask, describeTask, posi
       };
     }
 
-    const start = iconAction("创建开发任务", "M7 4 20 12 7 20Z", withDetail(createTask));
+    const start = iconAction("创建开发任务", "M7 4 20 12 7 20Z", withDetail(async (value) => {
+      if (detailView.open) {
+        const saved = await closeDetail();
+        if (!saved) return;
+        value = { ...value, ...saved };
+      }
+      createTask(value);
+    }));
     start.classList.add("requirement-start-icon");
     start.dataset.requestKey = "start-requirement-" + item.id;
-    const edit = iconAction("编辑需求", "m4 16-1 5 5-1L20 8a2.8 2.8 0 0 0-4-4L4 16Zm10-10 4 4", withDetail(openEditor));
-    edit.dataset.requestKey = "edit-requirement-" + item.id;
-    const remove = iconAction("删除需求", "M4 7h16M9 7V4h6v3m3 0-1 14H7L6 7m4 4v6m4-6v6", () => openDeleteDialog(item));
-    remove.classList.add("requirement-delete-icon");
-    actions.append(start, edit, remove);
+    actions.append(start, remove);
     return actions;
   }
 
@@ -127,22 +153,61 @@ export function requirementViews({ api, navigate, createTask, describeTask, posi
     return request.signal;
   }
 
-  function show(id = "") {
-    location = id;
-    listView.hidden = Boolean(id);
-    detailView.hidden = !id;
+  function show(id) {
+    location = true;
     positionSelections();
-    return id ? loadDetail(id) : loadList();
+    const loading = loadList();
+    if (id) openDetail(id);
+    return loading;
   }
 
   function leave() {
     request?.abort();
+    detailRequest?.abort();
     clearTimeout(searchTimer);
     listView.removeAttribute("aria-busy");
     location = undefined;
+    detailID = undefined;
+    if (detailView.open) detailView.close();
     if (dialog.open) dialog.close();
     if (deleteDialog.open) deleteDialog.close();
   }
+
+  function openDetail(id) {
+    detailID = id;
+    if (!detailView.open) detailView.showModal();
+    void loadDetail(id);
+  }
+
+  async function closeDetail() {
+    if (closingDetail) return null;
+    closingDetail = true;
+    try {
+      const session = editSession;
+      if (session?.id !== detailID) {
+        detailView.close();
+        return {};
+      }
+      selectField(undefined, false, false);
+      const saved = await saveDetail();
+      if (saved && session === editSession && detailView.open) detailView.close();
+      return saved;
+    } finally {
+      closingDetail = false;
+    }
+  }
+
+  get("closeRequirementDetail").addEventListener("click", () => { void closeDetail(); });
+  detailView.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    void closeDetail();
+  });
+
+  detailView.addEventListener("close", () => {
+    if (detailView.open) return;
+    detailRequest?.abort();
+    detailID = undefined;
+  });
 
   function positionSelections() {
     positionLiquidSelection(pages, '[aria-current="page"]');
@@ -159,6 +224,15 @@ export function requirementViews({ api, navigate, createTask, describeTask, posi
     return cell;
   }
 
+  function appendPriority(target, priority, fallback = "—") {
+    target.replaceChildren();
+    if (priorityLabels[priority]) {
+      appendCell(target, priorityLabels[priority], "requirement-priority priority-" + priority);
+    } else {
+      target.textContent = fallback;
+    }
+  }
+
   function requirementStatus(item) {
     return item.taskId ? "已转开发" : "待处理";
   }
@@ -168,16 +242,29 @@ export function requirementViews({ api, navigate, createTask, describeTask, posi
     const row = document.createElement("div");
     row.className = "task-row";
     row.addEventListener("click", (event) => {
-      if (!event.target.closest("a, button") && !window.getSelection()?.toString()) void navigate(path);
+      if (!event.target.closest("a, button") && !window.getSelection()?.toString()) openDetail(item.id);
     });
-    const title = link(item.title, path);
+    const title = document.createElement("a");
+    title.href = path;
+    title.textContent = item.title;
     title.className = "task-name";
+    title.addEventListener("click", (event) => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      openDetail(item.id);
+    });
     appendCell(row, "").append(title);
-    appendCell(row, priorityLabels[item.priority], "phase");
+    appendPriority(appendCell(row, ""), item.priority);
     const statusCell = appendCell(row, "");
     appendCell(statusCell, requirementStatus(item), item.taskId ? "state done" : "state waiting");
-    appendCell(row, item.dueDate || "—", "phase");
+    appendCell(row, item.dueDate?.replace("T", " ") || "—", "phase");
     appendCell(row, timeAgo(item.createdAt), "time").title = timeFormat.format(new Date(item.createdAt));
+    const { phase, status: [statusLabel, style] } = describeTask(item);
+    const progress = appendCell(row, item.taskId ? "" : "—", "requirement-task-progress");
+    if (item.taskId) {
+      if (phase) appendCell(progress, phase, "phase");
+      appendCell(progress, statusLabel || "已关联", "state " + (style || ""));
+    }
     row.append(requirementActions(item, true));
     return row;
   }
@@ -221,55 +308,33 @@ export function requirementViews({ api, navigate, createTask, describeTask, posi
   }
 
   async function loadDetail(id) {
-    const signal = newRequest();
+    detailRequest?.abort();
+    detailRequest = new AbortController();
+    const signal = detailRequest.signal;
     const status = get("requirementDetailStatus");
     const retry = get("retryRequirementDetail");
     const card = get("requirementDetailCard");
-    status.textContent = "";
+    status.textContent = "正在读取需求…";
     retry.hidden = card.hidden = true;
     try {
       const item = await api(endpoint("/detail", id), { signal });
       if (signal.aborted) return;
       const header = document.createElement("header");
-      const title = document.createElement("h2");
-      title.textContent = item.title;
-      header.append(title);
-      if (!item.taskId) header.append(requirementActions(item));
-      const fields = document.createElement("dl");
-      for (const [name, value] of [
-        ["需求状态", requirementStatus(item)],
-        ["优先级", priorityLabels[item.priority] || "未设置"],
-        ["截止日期", item.dueDate || "未设置"],
-        ["更新时间", timeFormat.format(new Date(item.updatedAt))],
-      ]) {
-        const label = document.createElement("dt");
-        const detail = document.createElement("dd");
-        label.textContent = name;
-        detail.textContent = value;
-        fields.append(label, detail);
-      }
+      header.className = "requirement-record-meta";
+      const meta = document.createElement("div");
+      meta.className = "requirement-detail-meta";
+      appendCell(meta, requirementStatus(item), item.taskId ? "state done" : "state waiting");
+      appendCell(meta, "更新于 " + timeFormat.format(new Date(item.updatedAt)), "phase");
       if (item.taskId) {
-        const label = document.createElement("dt");
-        const detail = document.createElement("dd");
-        label.textContent = "开发任务";
         const { phase, status: [statusLabel] } = describeTask(item);
         const description = [phase, statusLabel].filter(Boolean).join(" · ") || "已关联";
-        detail.append(link("打开任务 · " + description, "#/tasks/" + encodeURIComponent(item.taskId)));
-        fields.append(label, detail);
+        meta.append(link("打开任务 · " + description, "#/tasks/" + encodeURIComponent(item.taskId)));
       }
-      const source = sourceLink(item.sourceUrl);
-      if (source) {
-        const label = document.createElement("dt");
-        const detail = document.createElement("dd");
-        label.textContent = "原始链接";
-        source.textContent = "打开原始需求";
-        detail.append(source);
-        fields.append(label, detail);
-      }
-      const body = document.createElement("div");
-      body.className = "requirement-body";
-      body.textContent = item.body;
-      card.replaceChildren(header, fields, body);
+      header.append(meta, requirementActions(item));
+      fillForm(item);
+      form.querySelector(".requirement-record-meta")?.remove();
+      fieldsByName.get("title").after(header);
+      card.replaceChildren(form);
       card.hidden = false;
       status.textContent = "";
     } catch (error) {
@@ -279,12 +344,104 @@ export function requirementViews({ api, navigate, createTask, describeTask, posi
     }
   }
 
-  function openEditor(item) {
+  function fieldInput(name) {
+    return name === "body" ? form.querySelector(".requirement-editor") : form.elements.namedItem(name);
+  }
+
+  function showField(name, editable) {
+    if (name === "body") {
+      editor.setEditable(editable);
+      return;
+    }
+    const field = fieldsByName.get(name);
+    const display = field.querySelector(".requirement-field-value");
+    const input = fieldInput(name);
+    display.hidden = editable;
+    input.hidden = !editable;
+    if (editable) return;
+    if (name === "priority") {
+      appendPriority(display, input.value, "未设置");
+    } else {
+      const value = name === "dueDate" ? input.value.replace("T", " ") : input.value;
+      display.textContent = value || "未填写";
+    }
+  }
+
+  function selectField(name, focus = true, autoSave = true) {
+    if (name === activeField || (name && closingDetail)) return;
+    const scrollTop = name === "body" ? detailView.scrollTop : undefined;
+    const previous = activeField;
+    if (previous === "body") editor.closeMenu();
+    if (previous) showField(previous, false);
+    activeField = name;
+    if (previous && autoSave) void saveDetail();
+    if (!name) return;
+    showField(name, true);
+    if (!focus) return;
+    if (name === "body") {
+      editor.focus({ preventScroll: true });
+      detailView.scrollTop = scrollTop;
+    } else {
+      const input = fieldInput(name);
+      input.focus();
+      if (name === "dueDate") {
+        try { input.showPicker?.(); } catch {}
+      }
+    }
+  }
+
+  const fieldIcons = {
+    sourceUrl: documentLinkIcon,
+    priority: "M5 21V4m0 1c5-5 9 4 15 0v10c-6 4-10-5-15 0",
+    dueDate: "M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Zm3-2v4m8-4v4M3 10h18",
+  };
+  for (const [name, field] of fieldsByName) {
+    if (fieldIcons[name]) field.querySelector("label").prepend(actionIcon(fieldIcons[name]));
+    if (name === "body") {
+      const body = get("requirementBody");
+      body.addEventListener("click", (event) => {
+        if (body.isContentEditable || event.target.closest("a, button, [data-image-preview]")) return;
+        selectField(name);
+        if (body.isContentEditable && event.detail > 0) editor.positionCaret(event);
+      });
+      body.addEventListener("keydown", (event) => {
+        if (event.target !== body || body.isContentEditable || !["Enter", " "].includes(event.key)) return;
+        event.preventDefault();
+        selectField(name);
+      });
+      continue;
+    }
+    field.querySelector(".requirement-field-value").addEventListener("click", () => selectField(name));
+  }
+  let pointerField;
+  detailView.addEventListener("pointerdown", (event) => {
+    if (event.button === 0) pointerField = event.target.closest("[data-requirement-field]");
+  });
+  detailView.addEventListener("click", (event) => {
+    const field = event.target.closest("[data-requirement-field]");
+    if (!field && (event.detail === 0 || pointerField === null)) selectField(undefined);
+    pointerField = undefined;
+  });
+
+  function fillForm(item) {
     editing = item?.id || "";
+    activeField = undefined;
     form.reset();
     formError.hidden = true;
-    get("requirementDialogTitle").textContent = editing ? "编辑需求" : "新建需求";
+    form.classList.toggle("requirement-inline-form", Boolean(editing));
+    get("requirementDialogTitle").hidden = Boolean(editing);
     for (const name of inputNames) form.elements.namedItem(name).value = item?.[name] || "";
+    if (/^\d{4}-\d{2}-\d{2}$/.test(item?.dueDate || "")) deadline.value = item.dueDate + "T00:00";
+    editor.reset(item);
+    editSession = item ? { id: item.id, item, saved: JSON.stringify(formInput(item)), pending: Promise.resolve() } : undefined;
+    get("requirementCreateActions").hidden = Boolean(item);
+    for (const name of fieldsByName.keys()) showField(name, !editing);
+  }
+
+  function openEditor() {
+    form.querySelector(".requirement-record-meta")?.remove();
+    dialog.append(form);
+    fillForm();
     dialog.showModal();
     form.elements.title.focus();
   }
@@ -292,7 +449,8 @@ export function requirementViews({ api, navigate, createTask, describeTask, posi
   function openDeleteDialog(item) {
     deletingID = item.id;
     deleteError.hidden = true;
-    get("deleteRequirementDescription").textContent = `确定删除「${item.title}」？删除后无法恢复。`;
+    const linked = item.taskId ? "已关联的开发任务会保留。" : "";
+    get("deleteRequirementDescription").textContent = `确定删除「${item.title}」？删除后无法恢复。${linked}`;
     deleteDialog.showModal();
     cancelDelete.focus();
   }
@@ -313,8 +471,8 @@ export function requirementViews({ api, navigate, createTask, describeTask, posi
         await api(endpoint("/detail", id), { method: "DELETE" });
         if (location !== origin || deletingID !== id || !deleteDialog.open) return;
         deleteDialog.close();
-        if (origin) await navigate("#/requirements", { replace: true });
-        else await loadList();
+        if (detailView.open && detailID === id) detailView.close();
+        await loadList();
       } catch (error) {
         if (location !== origin || deletingID !== id || !deleteDialog.open) return;
         deleteError.textContent = error.message;
@@ -327,27 +485,102 @@ export function requirementViews({ api, navigate, createTask, describeTask, posi
 
   get("newRequirement").addEventListener("click", () => openEditor());
   get("emptyNewRequirement").addEventListener("click", () => openEditor());
-  get("cancelRequirement").addEventListener("click", () => dialog.close());
+  get("closeNewRequirement").addEventListener("click", () => dialog.close());
+  form.noValidate = true;
+
+  function formInput(item) {
+    const input = { ...Object.fromEntries(new FormData(form)), ...editor.value() };
+    if (item?.dingTalkUrl) input.dingTalkUrl = item.dingTalkUrl;
+    return input;
+  }
+
+  function validateInput(input) {
+    for (const name of inputNames) {
+      const field = fieldInput(name);
+      if (!field.validity.valid) return { name, message: field.validationMessage };
+    }
+    if (!input.title.trim()) return { name: "title", message: "请输入需求标题" };
+    if (!input.body.trim()) return { name: "body", message: "请输入需求正文" };
+    return null;
+  }
+
+  function showFormError(message) {
+    formError.textContent = message;
+    formError.hidden = !message;
+  }
+
+  async function saveDetail() {
+    const session = editSession;
+    if (!session || session.id !== detailID) return null;
+    await editor.whenReady();
+    if (session !== editSession || session.id !== detailID) return null;
+    const input = formInput(session.item);
+    const serialized = JSON.stringify(input);
+    const invalid = validateInput(input);
+    const save = session.pending.then(async () => {
+      if (serialized === session.saved) {
+        if (session === editSession) showFormError("");
+        return session.item;
+      }
+      if (invalid) {
+        if (session === editSession) showFormError("未能自动保存。 " + invalid.message);
+        return null;
+      }
+      try {
+        await api(endpoint("/detail", session.id), { method: "PATCH", body: serialized });
+        session.saved = serialized;
+        session.item = { ...session.item, ...input };
+        if (session === editSession && detailView.open && detailID === session.id) {
+          showFormError("");
+          const source = form.querySelector(".requirement-record-meta a.requirement-icon-action");
+          const updatedSource = documentAction(session.item.sourceUrl);
+          if (source && updatedSource) source.replaceWith(updatedSource);
+          else if (source) source.remove();
+          else if (updatedSource) form.querySelector(".requirement-record-meta .requirement-actions")?.prepend(updatedSource);
+        }
+        if (location) void loadList();
+        return session.item;
+      } catch (error) {
+        if (session === editSession && detailView.open) showFormError("自动保存失败。 " + error.message);
+        return null;
+      }
+    });
+    session.pending = save;
+    return save;
+  }
+
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    const id = editing;
-    const input = Object.fromEntries(new FormData(form));
-    const route = location;
+    if (editing) {
+      selectField(undefined, false, false);
+      void saveDetail();
+      return;
+    }
+    if (!dialog.open) return;
     void runButtonRequest(get("saveRequirement"), async () => {
-      formError.hidden = true;
+      await editor.whenReady();
+      if (!dialog.open || editing) return;
+      const input = formInput();
+      const invalid = validateInput(input);
+      if (invalid) {
+        showFormError(invalid.message);
+        if (invalid.name === "body") editor.focus();
+        else fieldInput(invalid.name).focus();
+        return;
+      }
+      showFormError("");
       try {
-        const item = await api(endpoint(id ? "/detail" : "", id), {
-          method: id ? "PATCH" : "POST", body: JSON.stringify(input),
-        });
-        if (route !== location || !dialog.open) return;
+        await api(endpoint(), { method: "POST", body: JSON.stringify(input) });
+        if (!dialog.open || editing) return;
         dialog.close();
-        if (id && route) await loadDetail(id);
-        else if (id) await loadList();
-        else await navigate("#/requirements/" + encodeURIComponent(item.id));
+        filter.status = "all";
+        filter.keyword = "";
+        filter.page = 1;
+        statusSelect.value = "all";
+        nameSearch.value = "";
+        await loadList();
       } catch (error) {
-        if (route !== location || !dialog.open) return;
-        formError.textContent = error.message;
-        formError.hidden = false;
+        if (dialog.open && !editing) showFormError(error.message);
       }
     });
   });
@@ -385,6 +618,6 @@ export function requirementViews({ api, navigate, createTask, describeTask, posi
     void loadList();
   });
   get("retryRequirementList").addEventListener("click", () => loadList());
-  get("retryRequirementDetail").addEventListener("click", () => loadDetail(location));
+  get("retryRequirementDetail").addEventListener("click", () => { if (detailID) void loadDetail(detailID); });
   return { show, leave };
 }
