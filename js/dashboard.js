@@ -45,8 +45,8 @@ export function dashboardView({ api, refreshStatus }) {
     metrics("dashboardTaskMetrics", [
       ["任务总数（含归档）", tasks.total],
       ["近 7 天新建", tasks.new],
-      ["等待人工", tasks.waiting, "#/tasks?status=attention"],
-      ["执行失败", tasks.failed, "#/tasks?status=failed"],
+      ["等待人工", tasks.waiting],
+      ["执行失败", tasks.failed],
       ["已归档", tasks.archived, "#/archives?group=all"],
     ]);
     summary.hidden = false;

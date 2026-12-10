@@ -6,6 +6,8 @@ export function dashboardTrend(canvas, detail) {
   ];
   let days = [];
   let selected = null;
+  let highlight = null;
+  let highlightFrame;
   let reveal = 1;
   let frame;
   const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
@@ -56,13 +58,27 @@ export function dashboardTrend(canvas, detail) {
       }
     }
 
-    const showSelection = selected !== null && (reveal === 1 || selected / (days.length - 1) <= reveal);
+    const showSelection = highlight !== null && (reveal === 1 || highlight / (days.length - 1) <= reveal);
+    const highlightedValue = (key) => {
+      const start = Math.floor(highlight);
+      const end = Math.ceil(highlight);
+      return days[start][key] + (days[end][key] - days[start][key]) * (highlight - start);
+    };
+    detail.hidden = !showSelection;
     if (showSelection) {
+      const day = days[selected];
+      const label = `${day.date.slice(5).replace("-", " 月 ")} 日 · 需求 ${day.requirements} · 任务 ${day.tasks}`;
+      if (detail.textContent !== label) detail.textContent = label;
+      const left = x(highlight);
+      const point = y(Math.max(highlightedValue("requirements"), highlightedValue("tasks")));
+      const maxLeft = Math.max(0, width - detail.offsetWidth);
+      detail.style.left = Math.max(0, Math.min(maxLeft, left + 10)) + "px";
+      detail.style.top = Math.max(0, point - detail.offsetHeight - 8) + "px";
       context.strokeStyle = color("--muted");
       context.setLineDash([3, 4]);
       context.beginPath();
-      context.moveTo(x(selected), gutter.top);
-      context.lineTo(x(selected), height - gutter.bottom);
+      context.moveTo(left, gutter.top);
+      context.lineTo(left, height - gutter.bottom);
       context.stroke();
       context.setLineDash([]);
     }
@@ -88,7 +104,7 @@ export function dashboardTrend(canvas, detail) {
       if (showSelection) {
         context.fillStyle = color("--surface");
         context.beginPath();
-        context.arc(x(selected), y(days[selected][key]), 4, 0, Math.PI * 2);
+        context.arc(x(highlight), y(highlightedValue(key)), 4, 0, Math.PI * 2);
         context.fill();
         context.stroke();
       }
@@ -96,11 +112,24 @@ export function dashboardTrend(canvas, detail) {
     context.restore();
   }
 
-  function update() {
-    const day = days[selected ?? days.length - 1];
-    const label = day ? `${day.date.slice(5).replace("-", " 月 ")} 日 · 需求 ${day.requirements} · 任务 ${day.tasks}` : "暂无趋势数据";
-    if (detail.textContent !== label) detail.textContent = label;
-    draw();
+  function select(index) {
+    if (index === selected) return;
+    selected = index;
+    cancelAnimationFrame(highlightFrame);
+    if (index === null || highlight === null || reducedMotion.matches) {
+      highlight = index;
+      draw();
+      return;
+    }
+    const from = highlight;
+    const start = performance.now();
+    function advanceHighlight(now) {
+      const progress = reducedMotion.matches ? 1 : Math.min(1, Math.max(0, (now - start) / 260));
+      highlight = from + (index - from) * (1 - (1 - progress) ** 3);
+      draw();
+      if (progress < 1) highlightFrame = requestAnimationFrame(advanceHighlight);
+    }
+    highlightFrame = requestAnimationFrame(advanceHighlight);
   }
 
   canvas.addEventListener("pointermove", (event) => {
@@ -108,20 +137,19 @@ export function dashboardTrend(canvas, detail) {
     const rect = canvas.getBoundingClientRect();
     const fraction = (event.clientX - rect.left - gutter.left) / (rect.width - gutter.left - gutter.right);
     const index = Math.min(days.length - 1, Math.max(0, Math.round(fraction * (days.length - 1))));
-    if (index === selected) return;
-    selected = index;
-    update();
+    select(index);
   });
   canvas.addEventListener("pointerleave", () => {
-    selected = null;
-    update();
+    select(null);
+  });
+  canvas.addEventListener("blur", () => {
+    select(null);
   });
   canvas.addEventListener("keydown", (event) => {
     if (!days.length || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
     event.preventDefault();
     const next = (selected ?? days.length - 1) + (event.key === "ArrowLeft" ? -1 : 1);
-    selected = Math.min(days.length - 1, Math.max(0, next));
-    update();
+    select(Math.min(days.length - 1, Math.max(0, next)));
   });
   new ResizeObserver(draw).observe(canvas);
   new MutationObserver(draw).observe(document.documentElement, { attributeFilter: ["data-theme"] });
@@ -130,7 +158,7 @@ export function dashboardTrend(canvas, detail) {
     if (frame !== undefined) cancelAnimationFrame(frame);
     frame = undefined;
     reveal = reducedMotion.matches || !days.length ? 1 : 0;
-    update();
+    draw();
     if (reveal === 1) return;
 
     const start = performance.now();
@@ -146,7 +174,9 @@ export function dashboardTrend(canvas, detail) {
 
   return (entries = days) => {
     days = entries;
-    selected = null;
+    cancelAnimationFrame(highlightFrame);
+    selected = highlight = null;
+    detail.hidden = true;
     revealLines();
   };
 }
