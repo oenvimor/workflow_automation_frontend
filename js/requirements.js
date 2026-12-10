@@ -6,7 +6,7 @@ const inputNames = ["title", "sourceUrl", "priority", "dueDate"];
 const documentLinkIcon = "M10 13a4 4 0 0 0 6 .4l4-4a4 4 0 0 0-6-6l-2 2m2 5a4 4 0 0 0-6-.4l-4 4a4 4 0 0 0 6 6l2-2";
 const timeFormat = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" });
 
-export function requirementViews({ api, createTask, describeTask, positionLiquidSelection, renderNumberedPages, timeAgo, renderMarkdown, readAttachments }) {
+export function requirementViews({ api, setStatusRoute, createTask, describeTask, positionLiquidSelection, renderNumberedPages, timeAgo, renderMarkdown, readAttachments }) {
   const get = (id) => document.getElementById(id);
   const listView = get("requirementsListView");
   const detailView = get("requirementDetailView");
@@ -153,8 +153,15 @@ export function requirementViews({ api, createTask, describeTask, positionLiquid
     return request.signal;
   }
 
-  function show(id) {
+  function show(id, status) {
     location = true;
+    if (status !== null && status !== undefined) {
+      filter.status = ["all", "pending", "converted"].includes(status) ? status : "all";
+      filter.page = 1;
+      filter.keyword = "";
+      statusSelect.value = filter.status;
+      nameSearch.value = "";
+    }
     positionSelections();
     const loading = loadList();
     if (id) openDetail(id);
@@ -238,7 +245,7 @@ export function requirementViews({ api, createTask, describeTask, positionLiquid
   }
 
   function renderRow(item) {
-    const path = "#/requirements/" + encodeURIComponent(item.id);
+    const path = "#/requirements/" + encodeURIComponent(item.id) + "?status=" + encodeURIComponent(filter.status);
     const row = document.createElement("div");
     row.className = "task-row";
     row.addEventListener("click", (event) => {
@@ -578,6 +585,7 @@ export function requirementViews({ api, createTask, describeTask, positionLiquid
         filter.page = 1;
         statusSelect.value = "all";
         nameSearch.value = "";
+        setStatusRoute("all");
         await loadList();
       } catch (error) {
         if (dialog.open && !editing) showFormError(error.message);
@@ -588,6 +596,7 @@ export function requirementViews({ api, createTask, describeTask, positionLiquid
   statusSelect.addEventListener("change", () => {
     filter.status = statusSelect.value;
     filter.page = 1;
+    setStatusRoute(filter.status);
     void loadList();
   });
   nameSearch.addEventListener("input", () => {

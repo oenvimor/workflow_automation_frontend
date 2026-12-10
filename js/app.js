@@ -1,3 +1,4 @@
+import { dashboardView } from "./dashboard.js";
 import { requirementTaskContent } from "./requirement-content.js";
 import { requirementViews } from "./requirements.js";
 import { codeBlock, copyButton } from "./copy.js";
@@ -1290,7 +1291,8 @@ async function refreshTasks() {
 }
 
 async function refreshVisibleTasks() {
-  if (document.hidden || !$("#requirementsPage").classList.contains("hidden")) return;
+  if (document.hidden || !$("#requirementsPage").classList.contains("hidden") ||
+      !$("#dashboardPage").classList.contains("hidden")) return;
   if (!state.selected) {
     await refreshTasks();
     return;
@@ -1417,6 +1419,7 @@ function renderRows() {
   const tasks = state.tasks.filter((task) => {
     if (state.filter === "archived") {
       if (!isArchived(task)) return false;
+      if (state.archiveGroupFilter === "all") return true;
       const group = task.archiveGroupId || defaultArchiveGroup.id;
       return group === state.archiveGroupFilter ||
         state.archiveGroups.some(({ id, parentId }) => id === group && parentId === state.archiveGroupFilter);
@@ -1424,6 +1427,8 @@ function renderRows() {
     if (isArchived(task) || (keyword && !task.title.toLowerCase().includes(keyword))) return false;
     if (state.filter === "created") return displayPhase(task.phase) === "plan";
     if (state.filter === "waiting") return needsUserAction(task);
+    if (state.filter === "attention") return ["waiting", "paused"].includes(taskState(task)[1]);
+    if (state.filter === "failed") return taskState(task)[1] === "error";
     if (state.filter === "done") return isCompleted(task);
     if (state.filter === "running") return !isCompleted(task) && !needsUserAction(task);
     return true;
@@ -1497,7 +1502,10 @@ function renderRows() {
 }
 
 function openTask(id, section = state.filter === "archived" ? "archives" : "tasks") {
-  return navigate("#/" + section + "/" + encodeURIComponent(id));
+  const query = section === "archives"
+    ? (state.archiveGroupFilter === "all" ? "?group=all" : "")
+    : "?status=" + encodeURIComponent(activeTaskFilter);
+  return navigate("#/" + section + "/" + encodeURIComponent(id) + query);
 }
 
 async function loadRoutedTask(id, signal) {
@@ -1817,17 +1825,17 @@ let routeTaskRequest;
 let originatingRequirementID = "";
 let activeRouteHash;
 let activeTaskFilter = state.filter;
+const dashboard = dashboardView({ api, refreshStatus });
 
 function setPage(section, title, archiveNavigation = section === "archivePage") {
   document.body.classList.toggle("workspace-active", section === "workspacePage");
-  for (const id of ["listPage", "archivePage", "workspacePage", "requirementsPage"]) {
+  for (const id of ["dashboardPage", "listPage", "archivePage", "workspacePage", "requirementsPage"]) {
     document.getElementById(id).classList.toggle("hidden", id !== section);
   }
   const showingRequirements = section === "requirementsPage";
-  $("#newTask").hidden = showingRequirements || archiveNavigation;
-  $("#newRequirement").hidden = !showingRequirements;
   $("#pageTitle").textContent = title;
-  const current = showingRequirements ? $("#navRequirements") : archiveNavigation ? $("#navArchives") : $("#navTasks");
+  const current = section === "dashboardPage" ? $("#navDashboard")
+    : showingRequirements ? $("#navRequirements") : archiveNavigation ? $("#navArchives") : $("#navTasks");
   for (const link of document.querySelectorAll(".workbench-nav a")) {
     if (link === current) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
@@ -1856,7 +1864,7 @@ function navigate(hash, { replace = false } = {}) {
     if (replace) {
       history.replaceState(null, "", hash);
     } else {
-      if (!location.hash) history.replaceState(null, "", "#/tasks");
+      if (!location.hash) history.replaceState(null, "", "#/dashboard");
       history.pushState(null, "", hash);
     }
     window.scrollTo(0, 0);
@@ -1865,22 +1873,46 @@ function navigate(hash, { replace = false } = {}) {
 }
 
 function renderRoute() {
+  if (!location.hash) history.replaceState(null, "", "#/dashboard");
   activeRouteHash = location.hash;
   routeTaskRequest?.abort();
   requirements.leave();
   leaveTaskWorkspace();
   if ($("#createDialog").open) $("#createDialog").close();
-  const [, section, id] = location.hash.match(/^#\/(tasks|archives|requirements)(?:\/([A-Za-z0-9_-]+))?$/) || [];
+  const [path, query] = location.hash.split("?");
+  const [, section, id] = path.match(/^#\/(tasks|archives|requirements)(?:\/([A-Za-z0-9_-]+))?$/) || [];
+  const params = new URLSearchParams(query);
+  if (path === "#/dashboard" || !section) {
+    if (path !== "#/dashboard") {
+      activeRouteHash = "#/dashboard";
+      history.replaceState(null, "", activeRouteHash);
+    }
+    setPage("dashboardPage", "仪表盘");
+    $("#globalError").classList.add("hidden");
+    return dashboard.load();
+  }
   if (section === "requirements") {
     setPage("requirementsPage", "需求列表");
     if (id) {
-      activeRouteHash = "#/requirements";
+      activeRouteHash = "#/requirements" + (query ? "?" + query : "");
       history.replaceState(null, "", activeRouteHash);
     }
     $("#globalError").classList.add("hidden");
-    return requirements.show(id);
+    return requirements.show(id, params.get("status"));
   }
   const showingArchives = section === "archives";
+  if (showingArchives && params.get("group") === "all") {
+    state.archiveGroupFilter = "all";
+    archiveSelectionInitialized = true;
+  }
+  if (!showingArchives && params.has("status")) {
+    const status = params.get("status");
+    const select = $("#taskStatusFilter");
+    activeTaskFilter = [...select.options].some((option) => option.value === status) ? status : "all";
+    select.value = activeTaskFilter;
+    $("#taskNameSearch").value = "";
+    state.taskPagesByFilter.delete(activeTaskFilter);
+  }
   state.filter = showingArchives ? "archived" : activeTaskFilter;
   if ((section === "tasks" || showingArchives) && id) {
     showTaskWorkspace(showingArchives);
@@ -1916,7 +1948,10 @@ function openCreateTask(item) {
 }
 
 const requirements = requirementViews({
-  api, createTask: openCreateTask, positionLiquidSelection, renderNumberedPages, timeAgo, renderMarkdown, readAttachments,
+  api, setStatusRoute: (value) => {
+    activeRouteHash = "#/requirements?status=" + encodeURIComponent(value);
+    history.replaceState(null, "", activeRouteHash);
+  }, createTask: openCreateTask, positionLiquidSelection, renderNumberedPages, timeAgo, renderMarkdown, readAttachments,
   describeTask(item) {
     const phase = phaseLabels[displayPhase(item.taskPhase)] || item.taskPhase;
     const status = item.taskStatus || item.taskArchived
@@ -3993,22 +4028,6 @@ function positionTaskSelections() {
   positionLiquidSelection($("#taskPages"), '[aria-current="page"]');
 }
 window.addEventListener("resize", positionTaskSelections);
-const workbenchNav = $(".workbench-nav");
-for (const button of workbenchNav.querySelectorAll(".workbench-nav-heading")) {
-  const links = document.getElementById(button.getAttribute("aria-controls"));
-  const storageKey = "workflow.navigation." + links.id;
-  function setExpanded(expanded) {
-    links.inert = !expanded;
-    button.setAttribute("aria-expanded", String(expanded));
-  }
-  setExpanded(localStorage.getItem(storageKey) !== "collapsed");
-  button.addEventListener("click", () => {
-    const expanded = button.getAttribute("aria-expanded") !== "true";
-    setExpanded(expanded);
-    localStorage.setItem(storageKey, expanded ? "expanded" : "collapsed");
-  });
-}
-
 function renderNumberedPages(pages, pageCount, currentPage, fallbackFocus) {
   if (Number(pages.dataset.count) === pageCount && Number(pages.dataset.current) === currentPage) return;
   const focusedPage = pages.contains(document.activeElement);
@@ -4055,7 +4074,7 @@ function orderedArchiveGroups() {
   return archiveSiblings().flatMap((group) => [group, ...archiveSiblings(group.id)]);
 }
 
-function setupArchiveGroupPicker(host, label, onSelect) {
+function setupArchiveGroupPicker(host, label, onSelect, allowAll = false) {
   const menuID = `${host.id}Menu`;
   host.innerHTML = `<button type="button" class="archive-picker-trigger" aria-label="${label}" aria-controls="${menuID}" aria-expanded="false"><span></span><span aria-hidden="true">▾</span></button><div class="archive-picker-menu" id="${menuID}" popover="auto" aria-label="${label}" role="group"></div>`;
   const trigger = host.querySelector("button");
@@ -4078,7 +4097,8 @@ function setupArchiveGroupPicker(host, label, onSelect) {
   function showGroups() {
     if (!menu.matches(":popover-open")) return;
     renderedGroups = state.archiveGroups;
-    menu.innerHTML = archiveSiblings().map((group) => {
+    const allOption = allowAll ? option({ id: "all", name: "全部分组" }) : "";
+    menu.innerHTML = allOption + archiveSiblings().map((group) => {
       const children = archiveSiblings(group.id);
       const open = expanded.has(group.id);
       return `<div class="archive-picker-root">${option(group)}${children.length ? `<button type="button" class="archive-disclosure" data-expand-picker-group="${escapeHTML(group.id)}" aria-expanded="${open}" aria-label="${escapeHTML(group.name)}的二级分组">▸</button>` : ""}</div>
@@ -4127,8 +4147,8 @@ function setupArchiveGroupPicker(host, label, onSelect) {
     if (menu.matches(":popover-open")) position();
   });
   return (id) => {
-    const next = state.archiveGroups.some((group) => group.id === id) ? id : defaultArchiveGroup.id;
-    const text = archiveGroupPath(next) || defaultArchiveGroup.name;
+    const next = (allowAll && id === "all") || state.archiveGroups.some((group) => group.id === id) ? id : defaultArchiveGroup.id;
+    const text = next === "all" ? "全部分组" : archiveGroupPath(next) || defaultArchiveGroup.name;
     const name = trigger.firstElementChild;
     if (value === next && name.textContent === text) {
       if (renderedGroups !== state.archiveGroups) showGroups();
@@ -4147,14 +4167,18 @@ const setArchiveFilterPicker = setupArchiveGroupPicker($("#archiveFilterPicker")
   archiveSelectionInitialized = true;
   state.archiveGroupFilter = id;
   const group = state.archiveGroups.find((group) => group.id === id);
-  localStorage.setItem("workflow.archiveRootGroup", group?.parentId || id);
+  if (id !== "all") localStorage.setItem("workflow.archiveRootGroup", group?.parentId || id);
+  activeRouteHash = id === "all" ? "#/archives?group=all" : "#/archives";
+  history.replaceState(null, "", activeRouteHash);
   renderArchiveGroupOptions();
   renderRows();
-});
+}, true);
 const setArchiveTargetPicker = setupArchiveGroupPicker($("#archiveTargetPicker"), "选择归档分组", (id) => renderArchiveGroupOptions(id));
 
 function renderArchiveGroupOptions(targetID = archiveTargetGroup) {
-  if (!state.archiveGroups.some(({ id }) => id === state.archiveGroupFilter)) state.archiveGroupFilter = defaultArchiveGroup.id;
+  if (state.archiveGroupFilter !== "all" && !state.archiveGroups.some(({ id }) => id === state.archiveGroupFilter)) {
+    state.archiveGroupFilter = defaultArchiveGroup.id;
+  }
   setArchiveFilterPicker(state.archiveGroupFilter);
   archiveTargetGroup = state.archiveGroups.some(({ id }) => id === targetID) ? targetID : defaultArchiveGroup.id;
   setArchiveTargetPicker(archiveTargetGroup);
@@ -4645,7 +4669,11 @@ settingsDialog.querySelector(".settings-menu").addEventListener("click", (event)
 $("#newTask").addEventListener("click", () => openCreateTask());
 $("#cancelCreate").addEventListener("click", () => $("#createDialog").close());
 $("#emptyNew").addEventListener("click", () => openCreateTask());
-bindRequestClick($("#backToTasks"), () => navigate(state.filter === "archived" ? "#/archives" : "#/tasks"));
+bindRequestClick($("#backToTasks"), () => {
+  const [, query] = location.hash.split("?");
+  const list = state.filter === "archived" ? "#/archives" : "#/tasks";
+  return navigate(list + (query ? "?" + query : ""));
+});
 document.addEventListener("click", (event) => {
   const link = event.target.closest?.("a[data-page-link]");
   if (!link || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -4657,6 +4685,8 @@ window.addEventListener("hashchange", () => {
 });
 $("#taskStatusFilter").addEventListener("change", (event) => {
   activeTaskFilter = state.filter = event.target.value;
+  activeRouteHash = "#/tasks?status=" + encodeURIComponent(activeTaskFilter);
+  history.replaceState(null, "", activeRouteHash);
   renderRows();
 });
 function searchTasks() {
@@ -4732,7 +4762,7 @@ $("#createForm").addEventListener("submit", (event) => {
         return;
       }
       const taskHash = "#/tasks/" + encodeURIComponent(task.id);
-      if (!location.hash) history.replaceState(null, "", "#/tasks");
+      if (!location.hash) history.replaceState(null, "", "#/dashboard");
       history.pushState(null, "", taskHash);
       activeRouteHash = taskHash;
       form.reset();
