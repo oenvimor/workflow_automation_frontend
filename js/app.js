@@ -627,7 +627,7 @@ function splitProgressHTML(task) {
         ? `<section class="split-item-field"><h4>${label}</h4><div class="split-item-field-content">${renderMarkdown(value)}</div></section>` : "";
       const list = (label, entries, tag) => entries?.length
         ? `<section class="split-item-field"><h4>${label}</h4><${tag} class="split-item-field-content">${entries.map((entry) => `<li>${renderMarkdown(entry)}</li>`).join("")}</${tag}></section>` : "";
-      return `<li><details class="split-item"${index === 0 ? " open" : ""}><summary><strong>${escapeHTML(item.title)}</strong>
+      return `<li><details class="split-item"><summary><strong>${escapeHTML(item.title)}</strong>
         <span class="split-item-status">${review ? "已审核" : index === split.current && active ? "处理中" : "待开发"}</span></summary>
         <div class="conversation-text split-item-body">
         ${field("拆分原因", item.splitReason)}
@@ -3462,7 +3462,7 @@ function renderWorkspace({ entering = false } = {}) {
     <div class="panel-body conversation-text">${renderMarkdown(split.globalAnalysis)}</div>
   </details>` : "";
   const defaultCard = completed ? "summary"
-    : cardGroup === "conversation" && split?.state === "review" && splitCard ? (globalAnalysis ? "global-analysis" : "split") : cardGroup;
+    : cardGroup === "conversation" && split?.state === "review" && globalAnalysis ? "global-analysis" : cardGroup;
   const previousCard = previousCenter?.dataset.activeCard;
   const previousCardAvailable = previousCard !== "split" && previousCard !== "global-analysis" ||
     (previousCard === "split" ? splitCard : globalAnalysis);
