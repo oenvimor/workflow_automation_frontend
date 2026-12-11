@@ -1476,6 +1476,27 @@ function taskPageKey() {
   return state.filter === "archived" ? `archived:${state.archiveGroupFilter}` : state.filter;
 }
 
+const selectedArchives = new Set();
+let selectedArchiveGroup;
+let archiveSelectionMode = false;
+let visibleArchiveIDs = [];
+
+function renderArchiveSelection() {
+  const count = selectedArchives.size;
+  const action = $("#moveSelectedArchives");
+  action.textContent = archiveSelectionMode ? "批量移动" : "批量操作";
+  action.disabled = archiveSelectionMode && count === 0;
+  $("#archiveSelectionBar").hidden = !archiveSelectionMode;
+  $("#cancelArchiveSelection").hidden = !archiveSelectionMode;
+  $("#archiveSelectPageControl").hidden = !archiveSelectionMode;
+  const selectPage = $("#archiveSelectPage");
+  const checked = visibleArchiveIDs.filter((id) => selectedArchives.has(id)).length;
+  selectPage.checked = visibleArchiveIDs.length > 0 && checked === visibleArchiveIDs.length;
+  selectPage.indeterminate = checked > 0 && !selectPage.checked;
+  selectPage.disabled = !visibleArchiveIDs.length || (!selectPage.checked && count + visibleArchiveIDs.length - checked > 200);
+  $("#archiveSelectionCount").textContent = archiveSelectionMode && count ? `已选 ${count} 个任务` : "";
+}
+
 function renderRows() {
   const keyword = $("#taskNameSearch").value.trim().toLowerCase();
   const tasks = state.tasks.filter((task) => {
@@ -1498,6 +1519,15 @@ function renderRows() {
     return bWaiting - aWaiting || (new Date(b.updatedAt).getTime() || 0) - (new Date(a.updatedAt).getTime() || 0);
 	});
   const showingArchives = state.filter === "archived";
+  if (!showingArchives || selectedArchiveGroup !== state.archiveGroupFilter) {
+    archiveSelectionMode = false;
+    selectedArchives.clear();
+  }
+  selectedArchiveGroup = showingArchives ? state.archiveGroupFilter : undefined;
+  if (showingArchives) {
+    const available = new Set(tasks.map((task) => task.id));
+    for (const id of selectedArchives) if (!available.has(id)) selectedArchives.delete(id);
+  }
   $(showingArchives ? "#archivedTaskCount" : "#taskCount").textContent = `${tasks.length} 个任务`;
   const pageCount = Math.ceil(tasks.length / state.taskPageSize);
   const pageKey = taskPageKey();
@@ -1508,7 +1538,11 @@ function renderRows() {
   const rows = $("#taskRows");
   rows.style.setProperty("--task-slots", String(pageCount > 1 ? state.taskPageSize : 0));
   const existing = new Map([...rows.querySelectorAll(".task-row")].map((row) => [row.dataset.id, row]));
-  tasks.slice(pageStart, pageStart + state.taskPageSize).forEach((task, index) => {
+  const visibleTasks = tasks.slice(pageStart, pageStart + state.taskPageSize);
+  visibleArchiveIDs = showingArchives ? visibleTasks.map((task) => task.id) : [];
+  renderArchiveSelection();
+  const canSelectArchive = showingArchives && archiveSelectionMode;
+  visibleTasks.forEach((task, index) => {
     const [label, style, icon] = taskState(task);
     let row = existing.get(task.id);
     if (!row) {
@@ -1516,12 +1550,39 @@ function renderRows() {
       template.innerHTML = '<div class="task-row" role="button" tabindex="0"><span><div class="task-name"></div><div class="task-sub"></div></span><span class="repo"></span><span class="task-group"></span><span class="phase"></span><span class="state"><i></i><span class="state-label"></span></span><span class="time"></span></div>';
       row = template.content.firstElementChild;
       row.dataset.id = task.id;
-      const open = () => openTask(row.dataset.id);
+      const open = () => {
+        if (state.filter !== "archived" || !archiveSelectionMode) return openTask(row.dataset.id);
+      };
       bindRequestClick(row, open, `open-task:${task.id}`);
       row.addEventListener("keydown", (event) => {
-        if (event.key === "Enter" || event.key === " ") { event.preventDefault(); void runButtonRequest(row, open); }
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        if (state.filter === "archived" && archiveSelectionMode) row.querySelector(".archive-task-checkbox")?.click();
+        else void runButtonRequest(row, open);
       });
     }
+    let checkbox = row.querySelector(".archive-task-checkbox");
+    if (canSelectArchive && !checkbox) {
+      checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.className = "archive-task-checkbox";
+      checkbox.addEventListener("click", (event) => event.stopPropagation());
+      checkbox.addEventListener("keydown", (event) => event.stopPropagation());
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked && selectedArchives.size >= 200) {
+          checkbox.checked = false;
+          return;
+        }
+        if (checkbox.checked) selectedArchives.add(task.id);
+        else selectedArchives.delete(task.id);
+        renderArchiveSelection();
+      });
+      row.firstElementChild.prepend(checkbox);
+    }
+    if (canSelectArchive) {
+      checkbox.checked = selectedArchives.has(task.id);
+      checkbox.setAttribute("aria-label", "选择归档任务 " + task.title);
+    } else checkbox?.remove();
     row.setAttribute("aria-label", `打开任务：${task.title}`);
     row.querySelector(".task-name").textContent = task.title;
     const groupName = isArchived(task) ? archiveGroupPath(task.archiveGroupId || defaultArchiveGroup.id) : "";
@@ -1949,6 +2010,7 @@ function renderRoute() {
   routeTaskRequest?.abort();
   requirements.leave();
   iterations.leave();
+  if (archiveTaskDialog.open) archiveTaskDialog.close();
   leaveTaskWorkspace();
   if ($("#createDialog").open) $("#createDialog").close();
   const [path, query] = location.hash.split("?");
@@ -4334,6 +4396,7 @@ const archiveGroupForm = $("#archiveGroupForm");
 let archiveGroupEdit = null;
 let taskToArchive = null;
 let movingArchivedTask = false;
+let batchArchiveIDs = null;
 const expandedArchiveGroups = new Set();
 
 const archiveGroupIcons = {
@@ -4593,18 +4656,24 @@ $("#cancelArchiveTask").addEventListener("click", () => archiveTaskDialog.close(
 $("#archiveTaskForm").addEventListener("submit", (event) => {
   event.preventDefault();
   const taskID = taskToArchive;
-  if (!taskID || state.selected?.id !== taskID) return;
+  const batch = batchArchiveIDs;
+  if (!batch && (!taskID || state.selected?.id !== taskID)) return;
+  const route = activeRouteHash;
   void runButtonRequest($("#confirmArchiveTask"), async () => {
     try {
       const moving = movingArchivedTask;
       await api("/api/tasks/archive", {
-        method: moving ? "PATCH" : "POST", body: JSON.stringify({ taskId: taskID, groupId: archiveTargetGroup }),
+        method: moving ? "PATCH" : "POST",
+        body: JSON.stringify({ ...(batch ? { taskIds: batch } : { taskId: taskID }), groupId: archiveTargetGroup }),
       });
-      if (taskToArchive === taskID && archiveTaskDialog.open) archiveTaskDialog.close();
-      if (state.selected?.id === taskID) {
-        if (moving) await refreshSelectedTask(taskID);
-        else $("#backToTasks").click();
-      }
+      if (activeRouteHash !== route) return;
+      archiveTaskDialog.close();
+      if (batch) {
+        archiveSelectionMode = false;
+        selectedArchives.clear();
+        renderRows();
+        await refreshTasks();
+      } else if (state.selected?.id === taskID) $("#backToTasks").click();
     } catch (error) {
       $("#archiveTaskError").textContent = error.message;
     }
@@ -4614,6 +4683,7 @@ $("#archiveTaskForm").addEventListener("submit", (event) => {
 async function openArchiveTask(moving = false) {
   const task = state.selected;
   if (!task || archiveTaskDialog.open) return;
+  batchArchiveIDs = null;
   taskToArchive = task.id;
   movingArchivedTask = moving;
   $("#archiveTaskTitle").textContent = moving ? "移动归档分组" : "归档任务";
@@ -4630,10 +4700,89 @@ async function openArchiveTask(moving = false) {
   }
 }
 
+const archiveDragRows = $("#taskRows");
+let archiveDrag;
+
+function selectArchiveRange(endID) {
+  const start = visibleArchiveIDs.indexOf(archiveDrag.startID);
+  const end = visibleArchiveIDs.indexOf(endID);
+  if (start === -1 || end === -1) return;
+  const previous = archiveDrag.previous;
+  selectedArchives.clear();
+  for (const id of previous) selectedArchives.add(id);
+  const direction = start <= end ? 1 : -1;
+  for (let index = start; index !== end + direction; index += direction) {
+    const id = visibleArchiveIDs[index];
+    if (!archiveDrag.selecting) selectedArchives.delete(id);
+    else if (selectedArchives.size < 200) selectedArchives.add(id);
+  }
+  for (const checkbox of archiveDragRows.querySelectorAll(".archive-task-checkbox")) {
+    checkbox.checked = selectedArchives.has(checkbox.closest(".task-row").dataset.id);
+  }
+  renderArchiveSelection();
+}
+
+archiveDragRows.addEventListener("pointerdown", (event) => {
+  if (event.pointerType !== "mouse" || event.button !== 0 || !archiveSelectionMode || state.filter !== "archived") return;
+  const row = event.target.closest(".task-row");
+  if (!row) return;
+  event.preventDefault();
+  archiveDrag = {
+    pointer: event.pointerId,
+    startID: row.dataset.id,
+    selecting: !selectedArchives.has(row.dataset.id),
+    previous: new Set(selectedArchives),
+  };
+  archiveDragRows.setPointerCapture(event.pointerId);
+  selectArchiveRange(row.dataset.id);
+});
+archiveDragRows.addEventListener("pointermove", (event) => {
+  if (event.pointerId !== archiveDrag?.pointer || !archiveSelectionMode) return;
+  const row = document.elementFromPoint(event.clientX, event.clientY)?.closest(".task-row");
+  if (row?.parentElement === archiveDragRows) selectArchiveRange(row.dataset.id);
+});
+archiveDragRows.addEventListener("lostpointercapture", (event) => {
+  if (event.pointerId === archiveDrag?.pointer) archiveDrag = undefined;
+});
+
+$("#archiveSelectPage").addEventListener("change", (event) => {
+  if (!archiveSelectionMode) return;
+  for (const id of visibleArchiveIDs) {
+    if (event.target.checked) selectedArchives.add(id);
+    else selectedArchives.delete(id);
+  }
+  renderRows();
+});
+$("#cancelArchiveSelection").addEventListener("click", () => {
+  archiveSelectionMode = false;
+  selectedArchives.clear();
+  renderRows();
+  $("#moveSelectedArchives").focus();
+});
+$("#moveSelectedArchives").addEventListener("click", () => {
+  if (!archiveSelectionMode) {
+    archiveSelectionMode = true;
+    renderRows();
+    $("#archiveSelectPage").focus();
+    return;
+  }
+  if (!selectedArchives.size || archiveTaskDialog.open) return;
+  batchArchiveIDs = [...selectedArchives];
+  taskToArchive = null;
+  movingArchivedTask = true;
+  $("#archiveTaskTitle").textContent = `移动 ${batchArchiveIDs.length} 个归档任务`;
+  $("#confirmArchiveTask").textContent = "确认移动";
+  $("#archiveTaskError").textContent = "";
+  renderArchiveGroupOptions(state.archiveGroupFilter);
+  archiveTaskDialog.showModal();
+});
+
 async function toggleArchive() {
   const task = state.selected;
   if (!task) return;
   if (!isArchived(task)) return openArchiveTask();
+  const confirmed = await confirmNearButton("#toggleArchive", "恢复任务？", "任务将移出归档，回到任务列表。", "确认恢复");
+  if (!confirmed || state.selected?.id !== task.id || !isArchived(state.selected)) return;
   return runButtonRequest($("#toggleArchive"), async () => {
     try {
       await api("/api/tasks/archive", { method: "DELETE", body: JSON.stringify({ taskId: task.id }) });
@@ -4721,7 +4870,11 @@ stableReleaseDismiss.addEventListener("click", () => {
   stableReleaseButton.focus();
 });
 
-function displayStableRelease(status, message, updatedAt) {
+let stableReleaseProgress;
+
+function displayStableRelease(status, message, updatedAt, progress) {
+  if (progress) stableReleaseProgress = progress;
+  progress = stableReleaseProgress;
   stableReleasePanel.dataset.status = status;
   stableReleaseRunning = status === "running";
   stableReleaseButton.disabled = stableReleaseRunning;
@@ -4732,25 +4885,51 @@ function displayStableRelease(status, message, updatedAt) {
   stableReleaseDismiss.hidden = !isResult;
   stableReleasePanel.classList.toggle("hidden", !visible);
   $("#stableReleaseMessage").textContent = visible ? message || "" : "";
+  const progressPanel = $("#stableReleaseProgress");
+  progressPanel.hidden = !visible || (status !== "running" && !progress);
+  const track = $("#stableReleaseTrack");
+  const total = progress?.total;
+  const step = progress?.step;
+  const reachedStep = status === "running" ? step : step - 1;
+  const percent = status === "succeeded" ? 100 : total ? Math.max(0, Math.min(100, reachedStep / total * 100)) : null;
+  if (percent === null) track.removeAttribute("aria-valuenow");
+  else track.setAttribute("aria-valuenow", String(Math.round(percent)));
+  track.style.setProperty("--release-progress", (percent ?? 0) + "%");
+  $("#stableReleaseStep").textContent = total ? `第 ${step} / ${total} 步` : "";
+  const events = $("#stableReleaseEvents");
+  const entries = progress?.events || [];
+  const signature = JSON.stringify(entries);
+  if (events.dataset.signature !== signature) {
+    events.dataset.signature = signature;
+    events.replaceChildren(...entries.map(({ message: text, at }) => {
+      const item = document.createElement("li");
+      const stamp = Date.parse(at);
+      item.textContent = (Number.isFinite(stamp) ? new Date(stamp).toLocaleTimeString("zh-CN") + "  " : "") + text;
+      return item;
+    }));
+    events.scrollTop = events.scrollHeight;
+  }
+  events.hidden = !entries.length;
 }
 
 async function refreshStableRelease() {
   window.clearTimeout(stableReleasePoll);
   try {
     const release = await api("/api/stable-release");
-    displayStableRelease(release.status, release.message, release.updatedAt);
+    displayStableRelease(release.status, release.message, release.updatedAt, release.progress);
   } catch {
     if (stableReleaseRunning) displayStableRelease("running", "等待工作台服务恢复，更新仍在执行。");
   }
-  if (stableReleaseRunning) stableReleasePoll = window.setTimeout(refreshStableRelease, 1800);
+  if (stableReleaseRunning) stableReleasePoll = window.setTimeout(refreshStableRelease, 1000);
 }
 
 bindRequestClick(stableReleaseButton, async () => {
   if (stableReleaseRunning) return;
+  stableReleaseProgress = undefined;
   displayStableRelease("running", "正在启动稳定版更新…");
   try {
     const release = await api("/api/stable-release", { method: "POST", body: "{}" });
-    displayStableRelease(release.status, release.message, release.updatedAt);
+    displayStableRelease(release.status, release.message, release.updatedAt, release.progress);
     if (stableReleaseRunning) void refreshStableRelease();
   } catch (error) {
     displayStableRelease("failed", error.message);

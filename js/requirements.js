@@ -109,7 +109,7 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
     if (source) actions.append(source);
     const remove = iconAction("删除需求", "M4 7h16M9 7V4h6v3m3 0-1 14H7L6 7m4 4v6m4-6v6", () => openDeleteDialog(item));
     remove.classList.add("requirement-delete-icon");
-    if (item.taskId) {
+    if (item.taskId && !item.taskArchived) {
       actions.append(remove);
       return actions;
     }
@@ -123,7 +123,7 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
             const fullItem = await api(endpoint("/detail", item.id));
             if (!location || !button.isConnected || dialog.open || deleteDialog.open ||
                 document.querySelector("#createDialog").open) return;
-            if (fullItem.taskId) {
+            if (fullItem.taskId && !fullItem.taskArchived) {
               await loadList();
               return;
             }
@@ -137,7 +137,8 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
       };
     }
 
-    const start = iconAction("创建开发任务", "M7 4 20 12 7 20Z", withDetail(async (value) => {
+    const startLabel = item.taskArchived ? "重新创建开发任务" : "创建开发任务";
+    const start = iconAction(startLabel, "M7 4 20 12 7 20Z", withDetail(async (value) => {
       if (detailView.open) {
         const saved = await closeDetail();
         if (!saved) return;
@@ -166,6 +167,7 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
     get("newRequirement").hidden = iterationPage;
     get("emptyNewRequirement").hidden = true;
     get("requirementIterationColumn").hidden = !iterationPage;
+    get("requirementActionsColumn").hidden = iterationPage;
     get("requirementTable").hidden = false;
     get("requirementPagination").hidden = false;
     get("requirementTable").classList.toggle("with-iteration-column", iterationPage);
@@ -278,7 +280,13 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
   }
 
   function requirementStatus(item) {
+    if (item.taskArchived) return "开发已归档";
     return item.taskId ? "已转开发" : "待处理";
+  }
+
+  function requirementStatusClass(item) {
+    if (item.taskArchived) return "state archived";
+    return item.taskId ? "state done" : "state waiting";
   }
 
   function renderRow(item) {
@@ -304,7 +312,7 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
     if (!iterationPage && item.iterationName) appendCell(name, item.iterationName, "task-sub");
     appendPriority(appendCell(row, ""), item.priority);
     const statusCell = appendCell(row, "");
-    appendCell(statusCell, requirementStatus(item), item.taskId ? "state done" : "state waiting");
+    appendCell(statusCell, requirementStatus(item), requirementStatusClass(item));
     appendCell(row, item.dueDate?.replace("T", " ") || "—", "phase");
     appendCell(row, timeAgo(item.createdAt), "time").title = timeFormat.format(new Date(item.createdAt));
     const { phase, status: [statusLabel, style] } = describeTask(item);
@@ -314,7 +322,7 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
       appendCell(progress, statusLabel || "已关联", "state " + (style || ""));
     }
     if (iterationPage) appendCell(row, item.iterationName || "—", "phase");
-    row.append(requirementActions(item, true));
+    if (!iterationPage) row.append(requirementActions(item, true));
     return row;
   }
 
@@ -373,7 +381,7 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
       header.className = "requirement-record-meta";
       const meta = document.createElement("div");
       meta.className = "requirement-detail-meta";
-      appendCell(meta, requirementStatus(item), item.taskId ? "state done" : "state waiting");
+      appendCell(meta, requirementStatus(item), requirementStatusClass(item));
       appendCell(meta, "更新于 " + timeFormat.format(new Date(item.updatedAt)), "phase");
       if (item.taskId) {
         const { phase, status: [statusLabel] } = describeTask(item);

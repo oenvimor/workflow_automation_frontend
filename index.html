@@ -83,7 +83,16 @@
         </div>
         <div class="dashboard-operation-feedback">
         <span id="codexReloadStatus" class="codex-reload-status" role="status"></span>
-        <div id="stableReleaseStatus" class="stable-release-status hidden"><span id="stableReleaseMessage" role="status"></span><button type="button" id="dismissStableRelease" class="stable-release-dismiss" aria-label="关闭更新提示" hidden>×</button></div>
+        <div id="stableReleaseStatus" class="stable-release-status hidden"><div class="stable-release-content">
+          <span id="stableReleaseMessage" role="status"></span>
+          <div class="stable-release-progress" id="stableReleaseProgress" hidden>
+            <div class="stable-release-meter">
+              <div id="stableReleaseTrack" class="stable-release-track" role="progressbar" aria-label="稳定版更新进度"><span></span></div>
+              <span id="stableReleaseStep"></span>
+            </div>
+            <ol id="stableReleaseEvents" aria-label="更新阶段记录"></ol>
+          </div>
+        </div><button type="button" id="dismissStableRelease" class="stable-release-dismiss" aria-label="关闭更新提示" hidden>×</button></div>
         </div>
       </div>
       <p id="dashboardError" class="error-banner" role="alert" hidden></p>
@@ -119,7 +128,8 @@
     <section id="listPage" class="hidden"><div class="intro-row"><div><h2>任务</h2><p>在一个地方跟进 Codex 开发任务、阶段和需要你处理的事项。</p></div><div class="list-heading-actions"><div class="updated" id="taskCount">0 个任务</div><button class="button primary" type="button" id="newTask">＋ 新建任务</button></div></div><form class="list-filters" id="taskListFilters" autocomplete="off"><label>状态<select id="taskStatusFilter"><option value="all">全部</option><option value="created">已创建</option><option value="running">进行中</option><option value="waiting">待处理</option><option value="done">已完成</option></select></label><label>名称<input id="taskNameSearch" type="search" placeholder="搜索任务名称" maxlength="200"></label></form><div id="taskListContent"><div class="task-table card"><div class="table-head"><div class="task-column-heading">任务名称<span class="task-column-resize" data-task-column="title" role="separator" tabindex="0" aria-label="调整任务名称列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div><div class="task-column-heading">仓库<span class="task-column-resize" data-task-column="repo" role="separator" tabindex="0" aria-label="调整仓库列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div><div class="task-column-heading">分组<span class="task-column-resize" data-task-column="group" role="separator" tabindex="0" aria-label="调整分组列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div><div class="task-column-heading">当前阶段<span class="task-column-resize" data-task-column="phase" role="separator" tabindex="0" aria-label="调整当前阶段列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div><div class="task-column-heading">状态<span class="task-column-resize" data-task-column="status" role="separator" tabindex="0" aria-label="调整状态列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div><div class="task-column-heading">更新时间<span class="task-column-resize" data-task-column="time" role="separator" tabindex="0" aria-label="调整更新时间列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div></div><div id="taskRows"></div><div class="empty hidden" id="empty"><div class="empty-icon">⌘</div><h3>从一个开发任务开始</h3><p>选择本地仓库并描述需求，工作台会把任务交给 Codex。</p><button class="button primary" id="emptyNew">创建第一个任务</button></div></div><nav class="task-pagination" aria-label="任务分页"><label for="taskPageSize">每页</label><select id="taskPageSize"><option value="10">10 条</option><option value="20">20 条</option><option value="50">50 条</option><option value="100">100 条</option></select><div id="taskPages" class="task-pages"></div></nav></div></section>
     <section id="archivePage" class="hidden" aria-label="归档管理">
       <div class="intro-row"><div><h2>已归档任务</h2><p>按分组查看、移动或恢复已归档的开发任务。</p></div><div class="updated" id="archivedTaskCount">0 个任务</div></div>
-      <div id="archiveFilterBar" class="archive-filter-bar"><div class="archive-picker" id="archiveFilterPicker"></div><button type="button" class="button" id="manageArchiveGroups">管理分组</button></div>
+      <div id="archiveFilterBar" class="archive-filter-bar"><div class="archive-picker" id="archiveFilterPicker"></div><button type="button" class="button" id="manageArchiveGroups">管理分组</button><button type="button" class="button" id="moveSelectedArchives">批量操作</button></div>
+      <div class="archive-filter-bar" id="archiveSelectionBar" role="group" aria-label="归档任务选择" hidden><label id="archiveSelectPageControl" hidden><input type="checkbox" id="archiveSelectPage">全选</label><button type="button" class="button" id="cancelArchiveSelection" hidden>取消选择</button><span id="archiveSelectionCount" class="updated" role="status"></span></div>
     </section>
     <section id="iterationsPage" class="hidden" aria-label="迭代管理"></section>
     <section id="requirementsPage" class="hidden" aria-label="需求列表">
@@ -152,7 +162,7 @@
             <div class="task-column-heading">创建时间<span class="task-column-resize" data-task-column="time" role="separator" tabindex="0" aria-label="调整创建时间列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div>
             <div class="task-column-heading">任务状态<span class="task-column-resize" data-task-column="progress" role="separator" tabindex="0" aria-label="调整任务状态列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div>
             <div class="task-column-heading" id="requirementIterationColumn" hidden>迭代</div>
-            <div class="task-column-heading">操作</div>
+            <div class="task-column-heading" id="requirementActionsColumn">操作</div>
           </div>
           <div id="requirementRows"></div>
           <div class="empty" id="requirementListMessage" role="status" hidden>
