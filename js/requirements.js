@@ -14,6 +14,9 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
   const form = get("requirementForm");
   const formError = get("requirementFormError");
   const editor = requirementEditor(form, renderMarkdown, readAttachments);
+  const iterationSelect = form.elements.iterationId;
+  const iterationHint = get("requirementIterationHint");
+  let iterationRequest;
   const deadline = form.elements.dueDate;
   deadline.addEventListener("click", () => {
     try { deadline.showPicker?.(); } catch {}
@@ -27,6 +30,7 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
   const pages = get("requirementPages");
   const pageSizeSelect = get("requirementPageSize");
   let location;
+  let iterationPage = false;
   let request;
   let detailRequest;
   let detailID;
@@ -153,8 +157,39 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
     return request.signal;
   }
 
-  function show(id, status) {
+  function show(id, status, iterationId, inIterations = false) {
     location = true;
+    iterationPage = inIterations;
+    get("iterationToolbar").hidden = !iterationPage;
+    get("requirementListFilters").hidden = iterationPage;
+    if (iterationPage) status = "all";
+    get("newRequirement").hidden = iterationPage;
+    get("emptyNewRequirement").hidden = true;
+    get("requirementIterationColumn").hidden = !iterationPage;
+    get("requirementTable").hidden = false;
+    get("requirementPagination").hidden = false;
+    get("requirementTable").classList.toggle("with-iteration-column", iterationPage);
+    get("requirementListTitle").textContent = iterationPage ? "版本需求" : "需求";
+    get("requirementListDescription").textContent = iterationPage
+      ? "选择迭代版本，查看和管理该版本的需求。"
+      : "查看和整理手动录入的需求，准备好后转为开发任务。";
+    if ((filter.iterationId || "") !== iterationId) {
+      filter.page = 1;
+      filter.keyword = nameSearch.value = "";
+      if (status == null) filter.status = statusSelect.value = "all";
+    }
+    if (iterationId) filter.iterationId = iterationId;
+    else delete filter.iterationId;
+    const label = get("requirementIterationFilterLabel");
+    get("requirementIterationFilter").hidden = !iterationId || iterationPage;
+    if (iterationId && !iterationPage) {
+      label.textContent = "当前迭代";
+      const signal = new AbortController();
+      iterationRequest = signal;
+      void api("/api/iterations", { signal: signal.signal }).then(({ list }) => {
+        if (!signal.signal.aborted) label.textContent = list.find((item) => item.id === iterationId)?.name || "迭代已不存在";
+      }).catch(() => {});
+    }
     if (status !== null && status !== undefined) {
       filter.status = ["all", "pending", "converted"].includes(status) ? status : "all";
       filter.page = 1;
@@ -171,6 +206,8 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
   function leave() {
     request?.abort();
     detailRequest?.abort();
+    iterationRequest?.abort();
+    iterationOptionsRequest?.abort();
     clearTimeout(searchTimer);
     listView.removeAttribute("aria-busy");
     location = undefined;
@@ -245,7 +282,9 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
   }
 
   function renderRow(item) {
-    const path = "#/requirements/" + encodeURIComponent(item.id) + "?status=" + encodeURIComponent(filter.status);
+    const params = new URLSearchParams({ status: filter.status });
+    if (filter.iterationId) params.set("iterationId", filter.iterationId);
+    const path = (iterationPage ? "#/iterations/" : "#/requirements/") + encodeURIComponent(item.id) + "?" + params;
     const row = document.createElement("div");
     row.className = "task-row";
     row.addEventListener("click", (event) => {
@@ -260,7 +299,9 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
       event.preventDefault();
       openDetail(item.id);
     });
-    appendCell(row, "").append(title);
+    const name = appendCell(row, "");
+    name.append(title);
+    if (!iterationPage && item.iterationName) appendCell(name, item.iterationName, "task-sub");
     appendPriority(appendCell(row, ""), item.priority);
     const statusCell = appendCell(row, "");
     appendCell(statusCell, requirementStatus(item), item.taskId ? "state done" : "state waiting");
@@ -272,6 +313,7 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
       if (phase) appendCell(progress, phase, "phase");
       appendCell(progress, statusLabel || "已关联", "state " + (style || ""));
     }
+    if (iterationPage) appendCell(row, item.iterationName || "—", "phase");
     row.append(requirementActions(item, true));
     return row;
   }
@@ -300,7 +342,8 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
       message.hidden = Boolean(result.list.length);
       total.textContent = `${result.total} 条需求`;
       status.textContent = "没有符合条件的需求";
-      emptyNew.hidden = emptyIcon.hidden = emptyDescription.hidden = Boolean(result.list.length);
+      emptyNew.hidden = emptyDescription.hidden = iterationPage || Boolean(result.list.length);
+      emptyIcon.hidden = Boolean(result.list.length);
       query.set("page", String(filter.page));
       renderedQuery = query.toString();
       renderNumberedPages(pages, pageCount, filter.page, pageSizeSelect);
@@ -365,11 +408,13 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
     const input = fieldInput(name);
     display.hidden = editable;
     input.hidden = !editable;
+    if (name === "iterationId") iterationHint.hidden = !editable;
     if (editable) return;
     if (name === "priority") {
       appendPriority(display, input.value, "未设置");
     } else {
-      const value = name === "dueDate" ? input.value.replace("T", " ") : input.value;
+      const value = name === "iterationId" ? iterationSelect.selectedOptions[0]?.text
+        : name === "dueDate" ? input.value.replace("T", " ") : input.value;
       display.textContent = value || "未填写";
     }
   }
@@ -391,6 +436,9 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
     } else {
       const input = fieldInput(name);
       input.focus();
+      if (name === "iterationId") {
+        try { input.showPicker?.(); } catch {}
+      }
       if (name === "dueDate") {
         try { input.showPicker?.(); } catch {}
       }
@@ -399,6 +447,7 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
 
   const fieldIcons = {
     sourceUrl: documentLinkIcon,
+    iterationId: "M7 3v4m10-4v4M3 10h18M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Zm2 10 2 2 4-4",
     priority: "M5 21V4m0 1c5-5 9 4 15 0v10c-6 4-10-5-15 0",
     dueDate: "M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Zm3-2v4m8-4v4M3 10h18",
   };
@@ -434,6 +483,12 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
     editing = item?.id || "";
     activeField = undefined;
     form.reset();
+    iterationOptionsRequest?.abort();
+    iterationSelect.replaceChildren(new Option("未归属迭代", ""));
+    if (item?.iterationId) iterationSelect.add(new Option(item.iterationName || item.iterationId, item.iterationId));
+    iterationSelect.value = item?.iterationId || "";
+    iterationSelect.disabled = false;
+    iterationHint.textContent = "";
     formError.hidden = true;
     form.classList.toggle("requirement-inline-form", Boolean(editing));
     get("requirementDialogTitle").hidden = Boolean(editing);
@@ -443,9 +498,39 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
     editSession = item ? { id: item.id, item, saved: JSON.stringify(formInput(item)), pending: Promise.resolve() } : undefined;
     get("requirementCreateActions").hidden = Boolean(item);
     for (const name of fieldsByName.keys()) showField(name, !editing);
+    void loadIterationOptions();
+  }
+
+  let iterationOptionsRequest;
+  async function loadIterationOptions() {
+    iterationOptionsRequest?.abort();
+    const request = iterationOptionsRequest = new AbortController();
+    const current = editing ? iterationSelect.value : filter.iterationId || "";
+    const existing = iterationSelect.selectedOptions[0]?.text;
+    const save = get("saveRequirement");
+    const creating = !editing;
+    if (creating) save.disabled = true;
+    iterationHint.textContent = "正在读取迭代…";
+    try {
+      const { list } = await api("/api/iterations", { signal: request.signal });
+      if (request.signal.aborted) return;
+      const selection = creating ? current : iterationSelect.value;
+      iterationSelect.replaceChildren(new Option("未归属迭代", ""));
+      for (const item of list) iterationSelect.add(new Option(item.name, item.id));
+      const matched = list.some((item) => item.id === selection);
+      if (selection && !matched && !creating) iterationSelect.add(new Option(existing || selection, selection));
+      iterationSelect.value = matched || !creating ? selection : "";
+      iterationHint.textContent = selection && !matched ? "原迭代已不存在，可选择其他迭代。" : "";
+      if (!creating && activeField !== "iterationId") showField("iterationId", false);
+    } catch {
+      if (!request.signal.aborted) iterationHint.textContent = "无法读取迭代列表，可重新打开弹窗重试。";
+    } finally {
+      if (creating && iterationOptionsRequest === request) save.disabled = false;
+    }
   }
 
   function openEditor() {
+    if (iterationPage) return;
     form.querySelector(".requirement-record-meta")?.remove();
     dialog.append(form);
     fillForm();
@@ -492,6 +577,15 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
 
   get("newRequirement").addEventListener("click", () => openEditor());
   get("emptyNewRequirement").addEventListener("click", () => openEditor());
+  dialog.addEventListener("close", () => {
+    if (!dialog.open) iterationOptionsRequest?.abort();
+  });
+  iterationSelect.addEventListener("change", () => {
+    if (editing && activeField === "iterationId") selectField(undefined);
+  });
+  detailView.addEventListener("close", () => {
+    if (!detailView.open && editing) iterationOptionsRequest?.abort();
+  });
   get("closeNewRequirement").addEventListener("click", () => dialog.close());
   form.noValidate = true;
 
@@ -534,7 +628,9 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
         return null;
       }
       try {
-        await api(endpoint("/detail", session.id), { method: "PATCH", body: serialized });
+        const update = { ...input };
+        if ((session.item.iterationId || "") === input.iterationId) delete update.iterationId;
+        await api(endpoint("/detail", session.id), { method: "PATCH", body: JSON.stringify(update) });
         session.saved = serialized;
         session.item = { ...session.item, ...input };
         if (session === editSession && detailView.open && detailID === session.id) {
@@ -563,7 +659,7 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
       void saveDetail();
       return;
     }
-    if (!dialog.open) return;
+    if (!dialog.open || get("saveRequirement").disabled) return;
     void runButtonRequest(get("saveRequirement"), async () => {
       await editor.whenReady();
       if (!dialog.open || editing) return;
@@ -585,7 +681,7 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
         filter.page = 1;
         statusSelect.value = "all";
         nameSearch.value = "";
-        setStatusRoute("all");
+        setStatusRoute("all", filter.iterationId, iterationPage);
         await loadList();
       } catch (error) {
         if (dialog.open && !editing) showFormError(error.message);
@@ -596,7 +692,7 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
   statusSelect.addEventListener("change", () => {
     filter.status = statusSelect.value;
     filter.page = 1;
-    setStatusRoute(filter.status);
+    setStatusRoute(filter.status, filter.iterationId, iterationPage);
     void loadList();
   });
   nameSearch.addEventListener("input", () => {
@@ -628,5 +724,5 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
   });
   get("retryRequirementList").addEventListener("click", () => loadList());
   get("retryRequirementDetail").addEventListener("click", () => { if (detailID) void loadDetail(detailID); });
-  return { show, leave };
+  return { show, leave, reload: loadList };
 }

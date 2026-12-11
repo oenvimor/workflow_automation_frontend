@@ -1,3 +1,4 @@
+import { iterationView } from "./iterations.js";
 import { dashboardView } from "./dashboard.js";
 import { requirementTaskContent } from "./requirement-content.js";
 import { requirementViews } from "./requirements.js";
@@ -1341,7 +1342,7 @@ async function refreshTasks() {
     renderRows();
     if (state.filter === "archived") await refreshArchiveGroups();
   } catch (error) {
-    if ($("#requirementsPage").classList.contains("hidden")) {
+    if ($("#requirementsPage").classList.contains("hidden") && $("#iterationsPage").classList.contains("hidden")) {
       $("#globalError").textContent = `无法读取工作台数据：${error.message}`;
       $("#globalError").classList.remove("hidden");
     }
@@ -1353,7 +1354,7 @@ async function refreshTasks() {
 
 async function refreshVisibleTasks() {
   if (document.hidden || !$("#requirementsPage").classList.contains("hidden") ||
-      !$("#dashboardPage").classList.contains("hidden")) return;
+      !$("#dashboardPage").classList.contains("hidden") || !$("#iterationsPage").classList.contains("hidden")) return;
   if (!state.selected) {
     await refreshTasks();
     return;
@@ -1887,15 +1888,24 @@ let originatingRequirementID = "";
 let activeRouteHash;
 let activeTaskFilter = state.filter;
 const dashboard = dashboardView({ api, refreshStatus });
+const iterations = iterationView({
+  api,
+  onSelect(iterationId) {
+    const query = new URLSearchParams({ iterationId });
+    void navigate("#/iterations?" + query);
+  },
+  onRequirementsChanged: () => requirements.reload(),
+});
 
 function setPage(section, title, archiveNavigation = section === "archivePage") {
   document.body.classList.toggle("workspace-active", section === "workspacePage");
-  for (const id of ["dashboardPage", "listPage", "archivePage", "workspacePage", "requirementsPage"]) {
+  for (const id of ["dashboardPage", "listPage", "archivePage", "workspacePage", "requirementsPage", "iterationsPage"]) {
     document.getElementById(id).classList.toggle("hidden", id !== section);
   }
   const showingRequirements = section === "requirementsPage";
   $("#pageTitle").textContent = title;
   const current = section === "dashboardPage" ? $("#navDashboard")
+    : section === "iterationsPage" ? $("#navIterations")
     : showingRequirements ? $("#navRequirements") : archiveNavigation ? $("#navArchives") : $("#navTasks");
   for (const link of document.querySelectorAll(".workbench-nav a")) {
     if (link === current) link.setAttribute("aria-current", "page");
@@ -1938,10 +1948,11 @@ function renderRoute() {
   activeRouteHash = location.hash;
   routeTaskRequest?.abort();
   requirements.leave();
+  iterations.leave();
   leaveTaskWorkspace();
   if ($("#createDialog").open) $("#createDialog").close();
   const [path, query] = location.hash.split("?");
-  const [, section, id] = path.match(/^#\/(tasks|archives|requirements)(?:\/([A-Za-z0-9_-]+))?$/) || [];
+  const [, section, id] = path.match(/^#\/(tasks|archives|requirements|iterations)(?:\/([A-Za-z0-9_-]+))?$/) || [];
   const params = new URLSearchParams(query);
   if (path === "#/dashboard" || !section) {
     if (path !== "#/dashboard") {
@@ -1952,14 +1963,39 @@ function renderRoute() {
     $("#globalError").classList.add("hidden");
     return dashboard.load();
   }
-  if (section === "requirements") {
-    setPage("requirementsPage", "需求列表");
+  if (section === "requirements" || section === "iterations") {
+    const iterationPage = section === "iterations";
+    const page = iterationPage ? "iterationsPage" : "requirementsPage";
+    const iterationId = params.get("iterationId") || "";
+    document.getElementById(page).append($("#requirementsListView"));
+    setPage(page, iterationPage ? "迭代管理" : "需求列表");
     if (id) {
-      activeRouteHash = "#/requirements" + (query ? "?" + query : "");
+      activeRouteHash = "#/" + section + (query ? "?" + query : "");
       history.replaceState(null, "", activeRouteHash);
     }
     $("#globalError").classList.add("hidden");
-    return requirements.show(id, params.get("status"));
+    if (!iterationPage) return requirements.show(id, params.get("status"), iterationId);
+    if (!params.has("iterationId")) {
+      const route = activeRouteHash;
+      $("#iterationToolbar").hidden = false;
+      $("#requirementListFilters").hidden = true;
+      $("#requirementTable").hidden = true;
+      $("#requirementPagination").hidden = true;
+      $("#newRequirement").hidden = true;
+      return iterations.load("").then((items) => {
+        if (activeRouteHash !== route) return;
+        const latest = items?.[0]?.id || "";
+        const loading = requirements.show(id, params.get("status") || "all", latest, true);
+        iterations.setSelection(latest);
+        if (items) {
+          params.set("iterationId", latest);
+          activeRouteHash = "#/iterations?" + params;
+          history.replaceState(null, "", activeRouteHash);
+        }
+        return loading;
+      });
+    }
+    return Promise.all([requirements.show(id, params.get("status"), iterationId, true), iterations.load(iterationId)]);
   }
   const showingArchives = section === "archives";
   if (showingArchives && params.get("group") === "all") {
@@ -2009,8 +2045,10 @@ function openCreateTask(item) {
 }
 
 const requirements = requirementViews({
-  api, setStatusRoute: (value) => {
-    activeRouteHash = "#/requirements?status=" + encodeURIComponent(value);
+  api, setStatusRoute: (value, iterationId, iterationPage) => {
+    const query = new URLSearchParams({ status: value });
+    if (iterationPage || iterationId) query.set("iterationId", iterationId || "");
+    activeRouteHash = (iterationPage ? "#/iterations?" : "#/requirements?") + query;
     history.replaceState(null, "", activeRouteHash);
   }, createTask: openCreateTask, positionLiquidSelection, renderNumberedPages, timeAgo, renderMarkdown, readAttachments,
   describeTask(item) {
@@ -4666,7 +4704,6 @@ $("#cancelDirectory").addEventListener("click", () => $("#directoryDialog").clos
 $("#directoryDialog").addEventListener("click", (event) => { if (event.target === $("#directoryDialog")) $("#directoryDialog").close(); });
 
 let stableReleasePoll;
-let stableReleaseExpiry;
 let stableReleaseNoticeKey;
 let stableReleaseRunning = false;
 const stableReleaseButton = $("#updateStable");
@@ -4675,7 +4712,6 @@ const stableReleaseDismiss = $("#dismissStableRelease");
 const stableReleaseStorageKey = "workflow.dismissedStableRelease";
 
 function hideStableRelease() {
-  window.clearTimeout(stableReleaseExpiry);
   stableReleasePanel.classList.add("hidden");
 }
 
@@ -4686,22 +4722,16 @@ stableReleaseDismiss.addEventListener("click", () => {
 });
 
 function displayStableRelease(status, message, updatedAt) {
-  window.clearTimeout(stableReleaseExpiry);
   stableReleasePanel.dataset.status = status;
   stableReleaseRunning = status === "running";
   stableReleaseButton.disabled = stableReleaseRunning;
   const isResult = status === "succeeded" || status === "failed";
-  const generatedAt = Date.parse(updatedAt);
-  const remaining = Number.isFinite(generatedAt)
-    ? Math.min(60_000, generatedAt + 60_000 - Date.now())
-    : 60_000;
   stableReleaseNoticeKey = isResult && updatedAt ? JSON.stringify([status, updatedAt]) : "";
   const dismissed = stableReleaseNoticeKey && sessionStorage.getItem(stableReleaseStorageKey) === stableReleaseNoticeKey;
-  const visible = status !== "idle" && (!isResult || (remaining > 0 && !dismissed));
+  const visible = status !== "idle" && (!isResult || !dismissed);
   stableReleaseDismiss.hidden = !isResult;
   stableReleasePanel.classList.toggle("hidden", !visible);
   $("#stableReleaseMessage").textContent = visible ? message || "" : "";
-  if (visible && isResult) stableReleaseExpiry = window.setTimeout(hideStableRelease, remaining);
 }
 
 async function refreshStableRelease() {

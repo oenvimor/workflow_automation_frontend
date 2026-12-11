@@ -142,6 +142,66 @@ function renderCellContent(cell, content, renderMarkdown) {
   }
 }
 
+const richTags = new Set(["P", "DIV", "SPAN", "BR", "HR", "B", "STRONG", "I", "EM", "U", "S", "DEL",
+  "SUB", "SUP", "CODE", "PRE", "UL", "OL", "LI", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6",
+  "A", "TABLE", "CAPTION", "THEAD", "TBODY", "TFOOT", "TR", "TH", "TD"]);
+const ignoredRichTags = new Set(["SCRIPT", "STYLE", "TEMPLATE", "IFRAME", "OBJECT", "SVG", "MATH", "HEAD", "BUTTON"]);
+const richStyles = ["color", "background-color", "font-family", "font-size", "font-weight", "font-style",
+  "text-decoration-line", "text-align", "vertical-align", "white-space", "letter-spacing", "line-height",
+  "list-style-type", "padding-left", "margin-left", "text-indent"];
+
+function copyRichNode(node, target, copyImage) {
+  if (node.nodeType === Node.TEXT_NODE) {
+    target.append(node.textContent);
+    return;
+  }
+  if (node.nodeType !== Node.ELEMENT_NODE) return;
+  if (copyImage(node, target) || ignoredRichTags.has(node.tagName)) return;
+  const tag = node.tagName;
+  const element = richTags.has(tag) ? document.createElement(tag) : null;
+  if (element) {
+    for (const property of richStyles) {
+      const value = node.style?.getPropertyValue(property);
+      if (value && !/[();]/.test(value.replace(/^(?:rgba?|hsla?)\([\d.,% /+-]+\)$/i, ""))) {
+        element.style.setProperty(property, value);
+      }
+    }
+    if (tag === "A") {
+      const href = node.getAttribute("href") || "";
+      if (/^(https?:\/\/|mailto:)/i.test(href)) {
+        element.setAttribute("href", href);
+        element.target = "_blank";
+        element.rel = "noopener noreferrer";
+      }
+    }
+    if (node.matches("td, th")) {
+      if (node.colSpan !== 1) element.colSpan = node.colSpan;
+      if (node.rowSpan !== 1) element.rowSpan = node.rowSpan;
+    }
+    if (tag === "OL" && node.hasAttribute("start")) element.start = node.start;
+    if (tag === "LI" && node.hasAttribute("value")) element.value = node.value;
+    if (node.classList.contains("markdown-table")) element.className = "markdown-table";
+    for (const align of ["left", "right", "center"]) {
+      if (node.classList.contains("align-" + align)) element.classList.add("align-" + align);
+    }
+    target.append(element);
+  }
+  const parent = element || target;
+  for (const child of node.childNodes) copyRichNode(child, parent, copyImage);
+  if (tag === "TABLE" && element && !element.parentElement?.closest(".markdown-table, table")) {
+    const wrapper = document.createElement("div");
+    wrapper.className = "markdown-table";
+    element.replaceWith(wrapper);
+    wrapper.append(element);
+  }
+}
+
+function richFragment(root, copyImage) {
+  const fragment = document.createDocumentFragment();
+  for (const child of root.childNodes) copyRichNode(child, fragment, copyImage);
+  return fragment;
+}
+
 export function renderRequirementContent(target, body, images, renderMarkdown) {
   const richContents = [];
   const markdown = (body || "").split("\n").map((line) => {
@@ -301,6 +361,7 @@ export function requirementEditor(form, renderMarkdown, readAttachments) {
   let historyIndex = 0;
   let images = new Map();
   let originalBody = "";
+  let originalHTML = "";
   let changed = false;
   let selection;
   let revision = 0;
@@ -362,8 +423,28 @@ export function requirementEditor(form, renderMarkdown, readAttachments) {
     return range;
   }
 
+  function pictureAtPointer(event) {
+    const direct = event.target.closest(".requirement-editor-picture");
+    if (direct) return direct;
+    const container = event.target;
+    if (container !== body && !container.matches("p, div, li, blockquote, td, th")) return null;
+    const pictures = [...container.querySelectorAll(".requirement-editor-picture")];
+    for (const picture of pictures.reverse()) {
+      const rect = picture.getBoundingClientRect();
+      if (event.clientY >= rect.top && event.clientY <= rect.bottom && event.clientX >= rect.right) return picture;
+    }
+    const last = pictures[0];
+    if (!last || event.clientY < last.getBoundingClientRect().bottom) return null;
+    const tail = document.createRange();
+    tail.setStartAfter(last);
+    tail.setEnd(container, container.childNodes.length);
+    return tail.toString().trim() ? null : last;
+  }
+
   function rangeAtPointer(event) {
     if (!(event instanceof MouseEvent) || (!event.clientX && !event.clientY)) return null;
+    const picture = pictureAtPointer(event);
+    if (picture) return rangeAfterPicture(picture);
     const point = document.caretPositionFromPoint?.(event.clientX, event.clientY);
     const range = point ? document.createRange() : document.caretRangeFromPoint?.(event.clientX, event.clientY);
     if (point) range.setStart(point.offsetNode, point.offset);
@@ -521,7 +602,20 @@ export function requirementEditor(form, renderMarkdown, readAttachments) {
   function value() {
     const text = changed ? markdownFromEditor(body) : originalBody;
     const referenced = new Set(Array.from(text.matchAll(imageReference), (match) => match[2]));
-    return { body: text, images: [...images.values()].filter(({ id }) => referenced.has(id)) };
+    let bodyHtml = originalHTML;
+    if (changed) {
+      const template = document.createElement("template");
+      template.content.append(richFragment(body, (node, target) => {
+        if (!node.dataset.requirementImage) return node.tagName === "IMG";
+        const image = document.createElement("img");
+        image.dataset.requirementImageId = node.dataset.requirementImage;
+        image.alt = node.querySelector("img")?.alt || "图片";
+        target.append(image);
+        return true;
+      }));
+      bodyHtml = template.innerHTML;
+    }
+    return { body: text, bodyHtml, images: [...images.values()].filter(({ id }) => referenced.has(id)) };
   }
 
   function imageImport() {
@@ -601,13 +695,31 @@ export function requirementEditor(form, renderMarkdown, readAttachments) {
   });
   function hydrate(item) {
     originalBody = item?.body || "";
+    originalHTML = item?.bodyHtml || "";
     changed = false;
     selection = null;
     images = new Map((item?.images || []).map((image) => [image.id, { ...image }]));
-    renderRequirementContent(body, originalBody, [...images.values()], renderMarkdown);
-    for (const image of body.querySelectorAll("img[data-requirement-image-id]")) {
-      const preview = image.parentElement;
-      preview.replaceWith(attachEditorImage(image));
+    if (originalHTML) {
+      const template = document.createElement("template");
+      template.innerHTML = originalHTML;
+      body.replaceChildren(richFragment(template.content, (node, target) => {
+        if (node.tagName !== "IMG") return false;
+        const stored = images.get(node.dataset.requirementImageId);
+        if (stored && imageDataURL.test(stored.dataUrl)) {
+          const image = document.createElement("img");
+          image.src = stored.dataUrl;
+          image.alt = node.alt || "图片";
+          image.dataset.requirementImageId = stored.id;
+          target.append(attachEditorImage(image));
+        } else if (node.alt) target.append(node.alt);
+        return true;
+      }));
+    } else {
+      renderRequirementContent(body, originalBody, [...images.values()], renderMarkdown);
+      for (const image of body.querySelectorAll("img[data-requirement-image-id]")) {
+        const preview = image.parentElement;
+        preview.replaceWith(attachEditorImage(image));
+      }
     }
   }
 
@@ -615,7 +727,7 @@ export function requirementEditor(form, renderMarkdown, readAttachments) {
     changed = true;
     const next = value();
     const previous = history[historyIndex];
-    if (next.body === previous.body && next.images.length === previous.images.length &&
+    if (next.body === previous.body && next.bodyHtml === previous.bodyHtml && next.images.length === previous.images.length &&
         next.images.every((image, index) => image.id === previous.images[index].id && image.width === previous.images[index].width)) return;
     next.images = next.images.map((image) => ({ ...image }));
     history.splice(historyIndex + 1, history.length, next);
@@ -651,47 +763,13 @@ export function requirementEditor(form, renderMarkdown, readAttachments) {
       }
     }
     if (revision !== marker || !form.closest("dialog").open) return null;
-    const allowed = new Set(["P", "DIV", "BR", "B", "STRONG", "I", "EM", "DEL", "S", "CODE", "PRE",
-      "UL", "OL", "LI", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6", "A", "TABLE", "THEAD",
-      "TBODY", "TFOOT", "TR", "TH", "TD"]);
-    function copy(node, target) {
-      if (node.nodeType === Node.TEXT_NODE) {
-        if (node.textContent.trim() || !target.matches?.("table, thead, tbody, tfoot, tr")) target.append(node.textContent);
-        return;
-      }
-      if (node.nodeType !== Node.ELEMENT_NODE || ["SCRIPT", "STYLE", "TEMPLATE", "IFRAME", "OBJECT", "SVG", "MATH", "HEAD"].includes(node.tagName)) return;
-      if (node.tagName === "IMG") {
-        const url = urls.get(node);
-        if (url) target.append(createPicture(url, node.alt || "图片"));
-        else target.append(node.alt || "");
-        return;
-      }
-      let destination = target;
-      if (allowed.has(node.tagName) && !(node.tagName === "A" && node.querySelector("img"))) {
-        destination = document.createElement(node.tagName);
-        if (node.matches("td, th")) {
-          destination.colSpan = node.colSpan;
-          destination.rowSpan = node.rowSpan;
-        }
-        if (node.tagName === "A") {
-          const link = node.getAttribute("href") || "";
-          if (/^(https?:\/\/|mailto:)/i.test(link)) destination.setAttribute("href", link);
-        }
-        target.append(destination);
-      }
-      for (const child of node.childNodes) copy(child, destination);
-      if (destination.matches?.("td, th") && !destination.hasChildNodes()) destination.append(document.createElement("br"));
-      if (destination !== target && destination.tagName === "TABLE" && !destination.parentElement?.closest("table")) {
-        const { cells, grid } = tableGrid(destination);
-        writeTable(destination, cells, grid.length);
-        const wrapper = document.createElement("div");
-        wrapper.className = "markdown-table";
-        destination.replaceWith(wrapper);
-        wrapper.append(destination);
-      }
-    }
-    const fragment = document.createDocumentFragment();
-    for (const node of template.content.childNodes) copy(node, fragment);
+    const fragment = richFragment(template.content, (node, target) => {
+      if (node.tagName !== "IMG") return false;
+      const url = urls.get(node);
+      if (url) target.append(createPicture(url, node.alt || "图片"));
+      else target.append(node.alt || "");
+      return true;
+    });
     return { fragment, standalone, warnings: importer.warnings };
   }
 
@@ -937,17 +1015,7 @@ export function requirementEditor(form, renderMarkdown, readAttachments) {
   });
   body.addEventListener("pointerdown", (event) => {
     if (!body.isContentEditable || event.button !== 0 || event.target.closest("button")) return;
-    const cell = event.target.closest("td, th");
-    if (!cell) return;
-    let picture = event.target.closest(".requirement-editor-picture");
-    if (!picture && event.target === cell) {
-      picture = [...cell.querySelectorAll(".requirement-editor-picture")].at(-1);
-      if (!picture || event.clientY < picture.getBoundingClientRect().bottom) return;
-      const tail = document.createRange();
-      tail.setStartAfter(picture);
-      tail.setEnd(cell, cell.childNodes.length);
-      if (tail.toString().trim()) return;
-    }
+    const picture = pictureAtPointer(event);
     if (!picture) return;
     event.preventDefault();
     moveCaret(rangeAfterPicture(picture));

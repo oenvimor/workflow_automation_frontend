@@ -26,6 +26,9 @@
             <a id="navRequirements" href="#/requirements" data-page-link title="需求列表">
               <svg class="workbench-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v13a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V3Zm8 0v5h4m-9 4h6m-6 4h6"/></svg><span>需求列表</span>
             </a>
+            <a id="navIterations" href="#/iterations" data-page-link title="迭代管理">
+              <svg class="workbench-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18m-14 5 2 2 4-4"/></svg><span>迭代管理</span>
+            </a>
           </div>
         </div>
       </div>
@@ -118,9 +121,20 @@
       <div class="intro-row"><div><h2>已归档任务</h2><p>按分组查看、移动或恢复已归档的开发任务。</p></div><div class="updated" id="archivedTaskCount">0 个任务</div></div>
       <div id="archiveFilterBar" class="archive-filter-bar"><div class="archive-picker" id="archiveFilterPicker"></div><button type="button" class="button" id="manageArchiveGroups">管理分组</button></div>
     </section>
+    <section id="iterationsPage" class="hidden" aria-label="迭代管理"></section>
     <section id="requirementsPage" class="hidden" aria-label="需求列表">
       <div id="requirementsListView">
-        <div class="intro-row"><div><h2>需求</h2><p>查看和整理手动录入的需求，准备好后转为开发任务。</p></div><div class="list-heading-actions"><div class="updated" id="requirementCount" role="status"></div><button class="button primary" type="button" id="newRequirement">＋ 新建需求</button></div></div>
+        <div class="intro-row"><div><h2 id="requirementListTitle">需求</h2><p id="requirementListDescription">查看和整理手动录入的需求，准备好后转为开发任务。</p></div><div class="list-heading-actions"><div class="updated" id="requirementCount" role="status"></div><button class="button primary" type="button" id="newRequirement">＋ 新建需求</button></div></div>
+        <div id="iterationToolbar" class="archive-filter-bar" hidden>
+          <label for="iterationPicker">迭代版本</label>
+          <select id="iterationPicker"><option value="">全部迭代</option></select>
+          <button type="button" class="button" id="manageIterations">管理迭代</button>
+        </div>
+        <p id="iterationError" class="error-banner" role="alert" hidden></p>
+        <div id="requirementIterationFilter" class="requirement-iteration-filter" hidden>
+          <span id="requirementIterationFilterLabel"></span>
+          <a href="#/requirements" data-page-link>查看全部需求</a>
+        </div>
         <form class="list-filters" id="requirementListFilters" autocomplete="off">
           <label>状态<select id="requirementStatusFilter"><option value="all">全部</option><option value="pending">待处理</option><option value="converted">已转开发</option></select></label>
           <label>名称<input id="requirementNameSearch" type="search" placeholder="搜索需求名称" maxlength="200"></label>
@@ -137,6 +151,7 @@
             <div class="task-column-heading">截止日期<span class="task-column-resize" data-task-column="due" role="separator" tabindex="0" aria-label="调整截止日期列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div>
             <div class="task-column-heading">创建时间<span class="task-column-resize" data-task-column="time" role="separator" tabindex="0" aria-label="调整创建时间列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div>
             <div class="task-column-heading">任务状态<span class="task-column-resize" data-task-column="progress" role="separator" tabindex="0" aria-label="调整任务状态列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div>
+            <div class="task-column-heading" id="requirementIterationColumn" hidden>迭代</div>
             <div class="task-column-heading">操作</div>
           </div>
           <div id="requirementRows"></div>
@@ -156,6 +171,42 @@
     <section id="workspacePage" class="hidden"><button class="back-link" id="backToTasks">← 所有任务</button><div id="workspace"></div></section>
   </main>
 </div>
+  <dialog id="manageIterationsDialog" aria-labelledby="manageIterationsTitle" class="archive-dialog">
+    <div class="archive-dialog-content">
+      <header>
+        <h2 id="manageIterationsTitle">管理迭代</h2>
+        <div class="archive-group-actions">
+          <button class="button" type="button" id="newIteration">＋ 新建迭代</button>
+          <button type="button" class="icon-button" id="closeManageIterations" aria-label="关闭管理迭代">×</button>
+        </div>
+      </header>
+      <div class="iteration-list">
+        <ul id="iterationRows" aria-label="迭代列表"></ul>
+        <div class="empty" id="iterationEmpty" hidden>
+          <div class="empty-icon" aria-hidden="true">⌘</div>
+          <h3>暂无迭代</h3>
+          <button class="button primary" type="button" id="emptyNewIteration">新建迭代</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="iterationDialog" aria-labelledby="iterationDialogTitle">
+    <form id="iterationForm" class="requirement-form">
+      <div class="modal-head"><h2 id="iterationDialogTitle">新建迭代</h2></div>
+      <label for="iterationName">迭代版本</label>
+      <input id="iterationName" type="text" placeholder="例如 5.12.0" maxlength="80" required autofocus>
+      <p id="iterationFormError" class="form-error" role="alert" hidden></p>
+      <div class="modal-actions"><button type="button" class="button" id="cancelIteration">取消</button><button type="submit" class="button primary" id="saveIteration">创建迭代</button></div>
+    </form>
+  </dialog>
+  <dialog id="deleteIterationDialog" aria-labelledby="deleteIterationTitle">
+    <form id="deleteIterationForm" class="requirement-form">
+      <div class="modal-head"><h2 id="deleteIterationTitle">删除迭代</h2></div>
+      <p id="deleteIterationDescription"></p>
+      <p id="deleteIterationError" class="form-error" role="alert" hidden></p>
+      <div class="modal-actions"><button type="button" class="button" id="cancelDeleteIteration" autofocus>取消</button><button type="submit" class="button archive-button" id="confirmDeleteIteration">确认删除</button></div>
+    </form>
+  </dialog>
   <dialog id="requirementDetailView" class="requirement-detail-dialog" aria-label="需求详情">
     <div class="requirement-dialog-top"><strong>需求详情</strong><button type="button" id="closeRequirementDetail" class="icon-button" aria-label="关闭需求详情">×</button></div>
     <div id="requirementDetailStatus" class="requirement-message" role="status"></div>
@@ -189,6 +240,12 @@
           <label for="requirementDueDate">截止日期</label>
           <button type="button" class="requirement-field-value" aria-label="修改截止日期" hidden></button>
           <input id="requirementDueDate" name="dueDate" type="datetime-local" min="1000-01-01T00:00" max="9999-12-31T23:59" step="60">
+        </div>
+        <div class="requirement-field" data-requirement-field="iterationId">
+          <label for="requirementIteration">所属迭代</label>
+          <button type="button" class="requirement-field-value" aria-label="修改所属迭代" hidden></button>
+          <select id="requirementIteration" name="iterationId"><option value="">未归属迭代</option></select>
+          <small id="requirementIterationHint" role="status"></small>
         </div>
       </div>
       <div class="requirement-field" data-requirement-field="body">
