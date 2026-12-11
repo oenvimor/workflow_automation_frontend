@@ -319,7 +319,7 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
     const progress = appendCell(row, item.taskId ? "" : "—", "requirement-task-progress");
     if (item.taskId) {
       if (phase) appendCell(progress, phase, "phase");
-      appendCell(progress, statusLabel || "已关联", "state " + (style || ""));
+      appendCell(progress, item.taskStatus ? statusLabel || "已关联" : "任务已删除", "state " + (style || ""));
     }
     if (iterationPage) appendCell(row, item.iterationName || "—", "phase");
     if (!iterationPage) row.append(requirementActions(item, true));
@@ -383,11 +383,12 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
       meta.className = "requirement-detail-meta";
       appendCell(meta, requirementStatus(item), requirementStatusClass(item));
       appendCell(meta, "更新于 " + timeFormat.format(new Date(item.updatedAt)), "phase");
-      if (item.taskId) {
+      if (item.taskId && item.taskStatus) {
         const { phase, status: [statusLabel] } = describeTask(item);
         const description = [phase, statusLabel].filter(Boolean).join(" · ") || "已关联";
         meta.append(link("打开任务 · " + description, "#/tasks/" + encodeURIComponent(item.taskId)));
       }
+      if (item.taskId && !item.taskStatus) appendCell(meta, "任务已删除", "phase");
       header.append(meta, requirementActions(item));
       fillForm(item);
       form.querySelector(".requirement-record-meta")?.remove();

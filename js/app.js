@@ -21,6 +21,7 @@ themeSelect.addEventListener("input", updateThemeSelection);
 
 const messageImageTypes = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 const messageDocumentExtensions = [".docx", ".xlsx"];
+const trashArchiveGroupID = "trash";
 const defaultArchiveGroup = { id: "default", name: "默认分组" };
 const creationDirectory = "/Users/zhangcheng/Private/zysd";
 const recentCommandDuration = 650;
@@ -508,10 +509,22 @@ function conversationBodyHTML(message, text, index) {
   if (message.role !== "user" || !text.startsWith("需求：\n") ||
       (text.length <= 500 && text.split("\n").length <= 14)) return content;
   return `<details class="conversation-long-requirement" data-requirement-message="${index}">
-    <summary><span class="requirement-message-preview">${escapeHTML(text.slice(0, 500))}</span><span class="requirement-message-more">显示更多</span><span class="requirement-message-less">收起</span></summary>
+    <summary><span class="requirement-message-preview">${escapeHTML(text.slice(0, 500))}</span><span class="requirement-message-more">显示更多</span></summary>
     ${content}
+    <button type="button" class="requirement-message-less">收起</button>
   </details>`;
 }
+
+document.addEventListener("click", (event) => {
+  const button = event.target.closest(".requirement-message-less");
+  if (!button) return;
+  const details = button.closest(".conversation-long-requirement");
+  const list = details.closest(".conversation-list");
+  const offset = list ? details.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop : 0;
+  details.open = false;
+  if (list && offset < list.scrollTop) list.scrollTop = offset;
+  details.querySelector("summary").focus({ preventScroll: true });
+});
 
 function conversationHTML(conversation = state.conversation, historical = false) {
   let conflictResolution = false;
@@ -1539,10 +1552,13 @@ function renderRows() {
   rows.style.setProperty("--task-slots", String(pageCount > 1 ? state.taskPageSize : 0));
   const existing = new Map([...rows.querySelectorAll(".task-row")].map((row) => [row.dataset.id, row]));
   const visibleTasks = tasks.slice(pageStart, pageStart + state.taskPageSize);
-  visibleArchiveIDs = showingArchives ? visibleTasks.map((task) => task.id) : [];
+  visibleArchiveIDs = showingArchives ? visibleTasks.filter((task) => task.archiveGroupId !== trashArchiveGroupID).map((task) => task.id) : [];
+  for (const task of state.tasks) {
+    if (task.archiveGroupId === trashArchiveGroupID) selectedArchives.delete(task.id);
+  }
   renderArchiveSelection();
-  const canSelectArchive = showingArchives && archiveSelectionMode;
   visibleTasks.forEach((task, index) => {
+    const canSelectArchive = showingArchives && archiveSelectionMode && task.archiveGroupId !== trashArchiveGroupID;
     const [label, style, icon] = taskState(task);
     let row = existing.get(task.id);
     if (!row) {
@@ -2121,6 +2137,60 @@ const requirements = requirementViews({
     return { phase, status };
   },
 });
+
+let completionAudio;
+let knownCompletedTasks;
+let completionPollPending = false;
+let completionAudioUnlocked = false;
+
+function playTaskCompletionSound() {
+  if (completionAudio?.state !== "running") return;
+  const start = completionAudio.currentTime;
+  [523.25, 659.25, 783.99].forEach((frequency, index) => {
+    const time = start + index * 0.12;
+    const tone = completionAudio.createOscillator();
+    const volume = completionAudio.createGain();
+    tone.type = "sine";
+    tone.frequency.value = frequency;
+    volume.gain.setValueAtTime(0, time);
+    volume.gain.linearRampToValueAtTime(0.12, time + 0.025);
+    volume.gain.exponentialRampToValueAtTime(0.001, time + 0.18);
+    tone.connect(volume).connect(completionAudio.destination);
+    tone.start(time);
+    tone.stop(time + 0.19);
+  });
+}
+
+async function pollTaskCompletion() {
+  if (completionPollPending || completionAudio?.state !== "running") return;
+  completionPollPending = true;
+  try {
+    const { list } = await api("/api/tasks");
+    const completed = new Set(list.filter(isCompleted).map((task) => task.id));
+    if (knownCompletedTasks && [...completed].some((id) => !knownCompletedTasks.has(id))) playTaskCompletionSound();
+    knownCompletedTasks = completed;
+  } catch {
+    // Keep the last successful snapshot across temporary API failures.
+  } finally {
+    completionPollPending = false;
+  }
+}
+
+function unlockCompletionAudio() {
+  const Audio = window.AudioContext || window.webkitAudioContext;
+  if (!Audio) return;
+  completionAudio ||= new Audio();
+  void completionAudio.resume().then(() => {
+    if (completionAudioUnlocked) return;
+    completionAudioUnlocked = true;
+    document.removeEventListener("pointerdown", unlockCompletionAudio);
+    document.removeEventListener("keydown", unlockCompletionAudio);
+    void pollTaskCompletion();
+    window.setInterval(pollTaskCompletion, 3000);
+  }).catch(() => {});
+}
+document.addEventListener("pointerdown", unlockCompletionAudio);
+document.addEventListener("keydown", unlockCompletionAudio);
 
 function celebrateTaskCompletion() {
   if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
@@ -3463,7 +3533,9 @@ function renderWorkspace({ entering = false } = {}) {
 
   const blocker = task.status === "persistence_error"
     ? '<div class="error-banner">任务状态未能可靠保存。请检查 MySQL 后重新加载任务。</div>' : "";
-  const archivedNotice = isArchived(task)
+  const inArchiveTrash = task.archiveGroupId === trashArchiveGroupID;
+  const archivedNotice = inArchiveTrash
+    ? '<div class="archive-notice">任务已移入垃圾箱，无法恢复，移入 7 天后自动删除。</div>' : isArchived(task)
     ? '<div class="archive-notice">任务已归档。Codex 会话没有停止；恢复任务后可以继续操作。</div>' : "";
   const releaseChatAvailable = canDiscussRelease(task);
   const completedChat = releaseChatAvailable && task.phase === "done";
@@ -3575,7 +3647,7 @@ function renderWorkspace({ entering = false } = {}) {
     ${phaseRetry ? `<button type="button" class="button primary" id="retryPhase" ${phaseBusy ? "disabled" : ""}>重试当前阶段</button>` : ""}
     ${!split || split.state === "releasing" ? `<button type="button" class="button" id="skipPhase" ${phaseBusy ? 'disabled title="请先结束当前执行"' : ""}>跳过当前阶段</button>` : ""}` : "";
 
-  $("#workspace").innerHTML = `<div class="workspace-head"><div class="workspace-heading"><h2>${escapeHTML(task.title)}</h2><p>${escapeHTML(task.repositoryPath)}</p></div><div class="workspace-actions">${phaseActions}<button type="button" class="button" id="releaseSessionLock" title="关闭当前任务的 Codex 会话并释放写入锁" ${!task.codexThreadId || task.codexActive || isCodexActive() || isStartingDevelopment() ? "disabled" : ""}>释放会话写入锁</button><button type="button" class="button refresh-workspace-button" id="refreshWorkspace" aria-label="刷新" title="刷新"><span class="refresh-icon" aria-hidden="true">↻</span></button><button type="button" class="button" id="toggleWorkspaceDetails" aria-expanded="false" aria-controls="workspaceDetails">运行事件</button>${isArchived(task) ? '<button type="button" class="button" id="moveArchivedTask">移动分组</button>' : ""}<button class="button ${isArchived(task) ? "" : "archive-button"}" id="toggleArchive">${isArchived(task) ? "恢复任务" : "归档任务"}</button></div></div><div class="phasebar">${phaseSteps}</div>${archivedNotice}
+  $("#workspace").innerHTML = `<div class="workspace-head"><div class="workspace-heading"><h2>${escapeHTML(task.title)}</h2><p>${escapeHTML(task.repositoryPath)}</p></div><div class="workspace-actions">${phaseActions}<button type="button" class="button" id="releaseSessionLock" title="关闭当前任务的 Codex 会话并释放写入锁" ${!task.codexThreadId || task.codexActive || isCodexActive() || isStartingDevelopment() ? "disabled" : ""}>释放会话写入锁</button><button type="button" class="button refresh-workspace-button" id="refreshWorkspace" aria-label="刷新" title="刷新"><span class="refresh-icon" aria-hidden="true">↻</span></button><button type="button" class="button" id="toggleWorkspaceDetails" aria-expanded="false" aria-controls="workspaceDetails">运行事件</button>${inArchiveTrash ? "" : `${isArchived(task) ? '<button type="button" class="button" id="moveArchivedTask">移动分组</button>' : ""}<button class="button ${isArchived(task) ? "" : "archive-button"}" id="toggleArchive">${isArchived(task) ? "恢复任务" : "归档任务"}</button>`}</div></div><div class="phasebar">${phaseSteps}</div>${archivedNotice}
     <div class="workspace-grid"><div><div id="approvalSlot">${blocker}</div>${completed ? completedResultCardsHTML(task, releaseDetailsOpen) : resultVisible ? result : ""}
       ${globalAnalysis}
       ${splitCard}
@@ -3861,8 +3933,10 @@ function renderWorkspace({ entering = false } = {}) {
   }, `${task.id}:release-session-lock`);
   bindRequestClick($("#refreshWorkspace"), refreshWorkspace, `${task.id}:refresh-workspace`);
   const archiveButton = $("#toggleArchive");
-  trackRequestButton(archiveButton, `${task.id}:archive`);
-  archiveButton.addEventListener("click", () => void toggleArchive());
+  if (archiveButton) {
+    trackRequestButton(archiveButton, `${task.id}:archive`);
+    archiveButton.addEventListener("click", () => void toggleArchive());
+  }
   $("#moveArchivedTask")?.addEventListener("click", () => void openArchiveTask(true));
 }
 
@@ -4419,9 +4493,9 @@ function renderArchiveGroupList() {
     `<div class="archive-group-row${parentId ? " is-child" : ""}" data-group-id="${escapeHTML(id)}" data-parent-id="${escapeHTML(parentId || "")}">${!parentId && siblingCounts.get(id)
       ? `<button type="button" class="archive-disclosure" data-expand-archive-group="${escapeHTML(id)}" aria-expanded="${expandedArchiveGroups.has(id)}" aria-label="${escapeHTML(name)}的二级分组">▸</button>` : '<i class="archive-disclosure-space" aria-hidden="true"></i>'}<span title="${escapeHTML(archiveGroupPath(id))}">${escapeHTML(name)}</span>
       <div class="archive-group-actions">
-        ${parentId ? "" : archiveGroupIcon("createChild", `在「${name}」下新建二级分组`, id)}
-        ${id === defaultArchiveGroup.id ? "" : archiveGroupIcon("deleteGroup", `删除「${name}」`, id)}
-        ${archiveGroupIcon("renameGroup", `重命名「${name}」`, id)}
+        ${parentId || id === trashArchiveGroupID ? "" : archiveGroupIcon("createChild", `在「${name}」下新建二级分组`, id)}
+        ${id === defaultArchiveGroup.id || id === trashArchiveGroupID ? "" : archiveGroupIcon("deleteGroup", `删除「${name}」`, id)}
+        ${id === trashArchiveGroupID ? "" : archiveGroupIcon("renameGroup", `重命名「${name}」`, id)}
         ${siblingCounts.get(parentId || "") > 1 ? archiveGroupIcon("dragGroup", `排序「${name}」，拖动或按上下方向键`, id) : ""}
       </div>
     </div>`).join("");
@@ -4662,9 +4736,14 @@ $("#archiveTaskForm").addEventListener("submit", (event) => {
   void runButtonRequest($("#confirmArchiveTask"), async () => {
     try {
       const moving = movingArchivedTask;
+      const groupID = archiveTargetGroup;
+      if (groupID === trashArchiveGroupID) {
+        const confirmed = await confirmNearButton("#confirmArchiveTask", "移入垃圾箱？", "移入后无法恢复或移到其他分组，任务将在移入 7 天后自动删除。", "确认移入");
+        if (!confirmed || !archiveTaskDialog.open || activeRouteHash !== route) return;
+      }
       await api("/api/tasks/archive", {
         method: moving ? "PATCH" : "POST",
-        body: JSON.stringify({ ...(batch ? { taskIds: batch } : { taskId: taskID }), groupId: archiveTargetGroup }),
+        body: JSON.stringify({ ...(batch ? { taskIds: batch } : { taskId: taskID }), groupId: groupID }),
       });
       if (activeRouteHash !== route) return;
       archiveTaskDialog.close();

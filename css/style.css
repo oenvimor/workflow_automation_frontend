@@ -1899,6 +1899,7 @@ a.dashboard-metric:is(:hover, :focus-visible) { border-color: var(--brand); }
 .split-item-body > details > summary { cursor: pointer; font-weight: 700; }
 .split-current { margin: 0 0 12px; }
 
+.conversation-message.user:has(.conversation-long-requirement) { width: 92%; }
 .conversation-long-requirement > summary { display: block; cursor: pointer; }
 .conversation-long-requirement > summary::-webkit-details-marker { display: none; }
 .requirement-message-preview {
@@ -1909,8 +1910,8 @@ a.dashboard-metric:is(:hover, :focus-visible) { border-color: var(--brand); }
   white-space: pre-wrap;
 }
 .requirement-message-more, .requirement-message-less { display: block; margin-block: 6px; color: var(--brand); }
-.conversation-long-requirement:not([open]) .requirement-message-less,
-.conversation-long-requirement[open] :is(.requirement-message-preview, .requirement-message-more) { display: none; }
+.requirement-message-less { border: 0; padding: 0; background: none; font: inherit; cursor: pointer; }
+.conversation-long-requirement[open] > summary { display: none; }
 
 .global-requirement-analysis > summary { cursor: pointer; }
 .global-requirement-analysis > .conversation-text { font-size: 13px; line-height: 1.7; }

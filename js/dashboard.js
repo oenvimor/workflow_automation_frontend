@@ -40,7 +40,6 @@ export function dashboardView({ api, refreshStatus }) {
       ["近 7 天新建", requirements.new],
       ["待转开发", requirements.pending, "#/requirements?status=pending"],
       ["已转开发", requirements.converted, "#/requirements?status=converted"],
-      ["待转开发中已逾期", requirements.overdue],
     ]);
     metrics("dashboardTaskMetrics", [
       ["任务总数（含归档）", tasks.total],
