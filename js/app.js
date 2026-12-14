@@ -3939,6 +3939,10 @@ function renderWorkspace({ entering = false } = {}) {
   bindRequestClick($("#releaseSessionLock"), async () => {
     try {
       await api("/api/tasks/release-session-lock", { method: "POST", body: JSON.stringify({ taskId: task.id }) });
+      if (state.selected?.id === task.id) {
+        stopConversationStream();
+        state.conversationError = "会话占用已释放；可在另一版本环境继续此任务";
+      }
       await refreshSelectedTask(task.id);
     } catch (error) {
       alert(error.message);
