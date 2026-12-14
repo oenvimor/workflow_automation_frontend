@@ -665,7 +665,7 @@ function splitProgressHTML(task) {
 
 function planReviewHTML() {
   const task = state.selected;
-  if (!task || displayPhase(task.phase) !== "plan" || isArchived(task) || selectedWorkMode(task) !== "plan") return "";
+  if (!task || displayPhase(task.phase) !== "plan" || isArchived(task) || task.sessionOccupied || selectedWorkMode(task) !== "plan") return "";
   if (state.startingDevelopmentTaskID === task.id || state.sendingMessage || isCodexActive()) return "";
   if (deferredPlanApproval(task)) return "";
   if (!task.approval && !recoverablePlanReply(task)) return "";
@@ -791,6 +791,7 @@ function startConversationStream(taskID) {
       return;
     }
     if (!update) return;
+    if (state.selected?.sessionOccupied) void refreshSelectedTask(taskID, { background: true });
     if (update.type === "release_updated" || update.type === "task_updated") {
       void refreshSelectedTask(taskID, { background: true });
       return;
@@ -993,6 +994,15 @@ function startConversationStream(taskID) {
       });
     }
   });
+  stream.onerror = () => {
+    if (state.selected?.id === taskID && state.conversationStream === stream) {
+      if (state.selected.sessionOccupied) {
+        state.conversationError = "已有会话占用，请退出其他会话后继续";
+        renderWorkspace(state.selected);
+      }
+      void refreshSelectedTask(taskID, { background: true });
+    }
+  };
 }
 
 function isCodexActive() {
@@ -3080,12 +3090,12 @@ function renderReleasePanel(task, releaseDetailsOpen = new Set()) {
   const deployStep = releasePanelSteps(steps).find((step) => step.name === "构建与部署");
   const archived = isArchived(task);
   const completed = isCompleted(task);
-  const canChooseDeployment = !completed && !archived && ["waiting_input", "failed"].includes(deployStep?.status);
+  const canChooseDeployment = !completed && !archived && !task.sessionOccupied && ["waiting_input", "failed"].includes(deployStep?.status);
   const currentReleaseStep = steps.find((step) => !["success", "skipped"].includes(step.status));
-  const canRetry = task.phase === "release" && task.status === "release_failed" && !archived && currentReleaseStep?.status === "failed";
-  const canStartReleaseStep = !completed && canDiscussRelease(task) && !canChooseDeployment && currentReleaseStep?.status === "waiting_input";
-  const canSkipReleaseStep = !completed && canDiscussRelease(task) && ["waiting_input", "failed"].includes(currentReleaseStep?.status);
-  const releaseControlsDisabled = task.codexActive || isCodexActive();
+  const canRetry = task.phase === "release" && task.status === "release_failed" && !archived && !task.sessionOccupied && currentReleaseStep?.status === "failed";
+  const canStartReleaseStep = !completed && !task.sessionOccupied && canDiscussRelease(task) && !canChooseDeployment && currentReleaseStep?.status === "waiting_input";
+  const canSkipReleaseStep = !completed && !task.sessionOccupied && canDiscussRelease(task) && ["waiting_input", "failed"].includes(currentReleaseStep?.status);
+  const releaseControlsDisabled = task.sessionOccupied || task.codexActive || isCodexActive();
   const rounds = task.result?.releaseRounds || [];
   const latestKey = `round-${rounds.length}`;
   const latestOpen = !releaseDetailsOpen.has(`closed-${latestKey}`);
@@ -3526,43 +3536,46 @@ function renderWorkspace({ entering = false } = {}) {
   const conversationTop = previousList && previousList.scrollHeight - previousList.clientHeight - previousList.scrollTop >= 16
     ? previousList.scrollTop : null;
   const phaseName = phaseLabels[displayPhase(task.phase)];
-  const phaseBusy = task.status === "running" || task.codexActive || isCodexActive();
-  const canControlPhase = !isArchived(task) && !completed && Boolean(phaseName) && task.status !== "persistence_error";
+  const phaseBusy = task.sessionOccupied || task.status === "running" || task.codexActive || isCodexActive();
+  const canControlPhase = !task.sessionOccupied && !isArchived(task) && !completed && Boolean(phaseName) && task.status !== "persistence_error";
   const phaseRetry = ["ready", "stage_failed", "codex_error", "needs_review", "paused"].includes(task.status);
   const phaseSteps = phaseBarHTML(task);
 
-  const blocker = task.status === "persistence_error"
-    ? '<div class="error-banner">任务状态未能可靠保存。请检查 MySQL 后重新加载任务。</div>' : "";
+  const sessionEnvironment = task.sessionEnvironment === "stable" ? "稳定版" : task.sessionEnvironment === "iteration" ? "迭代版" : "其他版本环境";
+  const blocker = task.sessionOccupied
+    ? `<div class="error-banner">已有会话占用（${sessionEnvironment}），请退出其他会话后继续</div>`
+    : task.status === "persistence_error"
+      ? '<div class="error-banner">任务状态未能可靠保存。请检查 MySQL 后重新加载任务。</div>' : "";
   const inArchiveTrash = task.archiveGroupId === trashArchiveGroupID;
   const archivedNotice = inArchiveTrash
     ? '<div class="archive-notice">任务已移入垃圾箱，无法恢复，移入 7 天后自动删除。</div>' : isArchived(task)
     ? '<div class="archive-notice">任务已归档。Codex 会话没有停止；恢复任务后可以继续操作。</div>' : "";
   const releaseChatAvailable = canDiscussRelease(task);
   const completedChat = releaseChatAvailable && task.phase === "done";
-  const messagePlaceholder = task.result?.sqlMigrationInProgress ? "Codex 正在执行测试库 SQL 迁移…" : isArchived(task) ? "请先恢复任务再继续会话"
+  const messagePlaceholder = task.sessionOccupied ? "已有会话占用，请退出其他会话后继续" : task.result?.sqlMigrationInProgress ? "Codex 正在执行测试库 SQL 迁移…" : isArchived(task) ? "请先恢复任务再继续会话"
     : completedChat ? "向 Codex 提问，或说明需要修复的问题…"
     : releaseChatAvailable ? "向 Codex 询问当前发布情况…"
     : task.phase === "release" ? "当前发布步骤正在处理，暂停或完成后可以发送消息"
     : task.phase === "development" ? "Codex 执行中，可发送补充要求或引导…"
     : "继续向 Codex 提交任务指令…";
   const accessControl = '<span class="composer-option" title="仅在收到明确写入指令或接口验收要求时执行写操作">完全访问</span>';
-  const canConfigureCodex = (!isArchived(task) && isCodexActive()) || releaseChatAvailable || (!isArchived(task) && !task.result?.sqlMigrationInProgress &&
+  const canConfigureCodex = !task.sessionOccupied && (((!isArchived(task) && isCodexActive()) || releaseChatAvailable || (!isArchived(task) && !task.result?.sqlMigrationInProgress &&
     task.status !== "ready" && ["plan", "development", "dev_review", "risk_review"].includes(displayPhase(task.phase)) &&
     !["persistence_error", "release_failed"].includes(task.status) &&
-    (task.status !== "needs_review" || task.phase === "development"));
+    (task.status !== "needs_review" || task.phase === "development"))));
   const gated = !canConfigureCodex || (!isCodexActive() && inPlan && Boolean(task.approval) && selectedCodexMode === "plan" && !deferredPlanApproval(task));
   const model = selectedCodexModel();
   const fastTier = fastServiceTier(model);
   const fastActive = Boolean(fastTier) && state.speedMode === "priority";
   const modelPicker = modelPickerHTML(model, !canConfigureCodex || state.codexModelsLoading || !state.codexModels.length);
   const inRiskReview = task.phase === "risk_review";
-  const canRequestRevision = task.phase === "dev_review" && !isArchived(task);
-  const canReviewRisks = inRiskReview && !isArchived(task);
+  const canRequestRevision = !task.sessionOccupied && task.phase === "dev_review" && !isArchived(task);
+  const canReviewRisks = !task.sessionOccupied && inRiskReview && !isArchived(task);
   const risks = task.result?.risks || [];
   const pendingRisks = risks.filter(isPendingRisk);
   const riskDrafts = state.riskDrafts.get(task.id);
   const riskSubmit = riskSubmitState(pendingRisks, riskDrafts);
-  const riskControlsDisabled = task.status === "running" || task.codexActive || isCodexActive() || state.submittingApproval === task.id;
+  const riskControlsDisabled = task.sessionOccupied || task.status === "running" || task.codexActive || isCodexActive() || state.submittingApproval === task.id;
   const developmentReport = task.result?.developmentReport;
   const sqlMigration = task.result?.sqlMigration;
   const canReviewSQL = sqlMigration?.required && !task.result?.sqlMigrationApplied &&
@@ -3647,7 +3660,7 @@ function renderWorkspace({ entering = false } = {}) {
     ${phaseRetry ? `<button type="button" class="button primary" id="retryPhase" ${phaseBusy ? "disabled" : ""}>重试当前阶段</button>` : ""}
     ${!split || split.state === "releasing" ? `<button type="button" class="button" id="skipPhase" ${phaseBusy ? 'disabled title="请先结束当前执行"' : ""}>跳过当前阶段</button>` : ""}` : "";
 
-  $("#workspace").innerHTML = `<div class="workspace-head"><div class="workspace-heading"><h2>${escapeHTML(task.title)}</h2><p>${escapeHTML(task.repositoryPath)}</p></div><div class="workspace-actions">${phaseActions}<button type="button" class="button" id="releaseSessionLock" title="关闭当前任务的 Codex 会话并释放写入锁" ${!task.codexThreadId || task.codexActive || isCodexActive() || isStartingDevelopment() ? "disabled" : ""}>释放会话写入锁</button><button type="button" class="button refresh-workspace-button" id="refreshWorkspace" aria-label="刷新" title="刷新"><span class="refresh-icon" aria-hidden="true">↻</span></button><button type="button" class="button" id="toggleWorkspaceDetails" aria-expanded="false" aria-controls="workspaceDetails">运行事件</button>${inArchiveTrash ? "" : `${isArchived(task) ? '<button type="button" class="button" id="moveArchivedTask">移动分组</button>' : ""}<button class="button ${isArchived(task) ? "" : "archive-button"}" id="toggleArchive">${isArchived(task) ? "恢复任务" : "归档任务"}</button>`}</div></div><div class="phasebar">${phaseSteps}</div>${archivedNotice}
+  $("#workspace").innerHTML = `<div class="workspace-head"><div class="workspace-heading"><h2>${escapeHTML(task.title)}</h2><p>${escapeHTML(task.repositoryPath)}</p></div><div class="workspace-actions">${phaseActions}<button type="button" class="button" id="releaseSessionLock" title="关闭当前任务的 Codex 会话并释放写入锁" ${task.sessionOccupied || !task.codexThreadId || task.codexActive || isCodexActive() || isStartingDevelopment() ? "disabled" : ""}>释放会话写入锁</button><button type="button" class="button refresh-workspace-button" id="refreshWorkspace" aria-label="刷新" title="刷新"><span class="refresh-icon" aria-hidden="true">↻</span></button><button type="button" class="button" id="toggleWorkspaceDetails" aria-expanded="false" aria-controls="workspaceDetails">运行事件</button>${inArchiveTrash ? "" : `${isArchived(task) ? '<button type="button" class="button" id="moveArchivedTask">移动分组</button>' : ""}<button class="button ${isArchived(task) ? "" : "archive-button"}" id="toggleArchive">${isArchived(task) ? "恢复任务" : "归档任务"}</button>`}</div></div><div class="phasebar">${phaseSteps}</div>${archivedNotice}
     <div class="workspace-grid"><div><div id="approvalSlot">${blocker}</div>${completed ? completedResultCardsHTML(task, releaseDetailsOpen) : resultVisible ? result : ""}
       ${globalAnalysis}
       ${splitCard}
