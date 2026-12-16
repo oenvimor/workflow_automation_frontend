@@ -50,6 +50,10 @@ export function createGitExplorer({ api, confirm }) {
   function render() {
     if (!task) { host.classList.add("hidden"); toggle.classList.add("hidden"); return; }
     host.classList.remove("hidden"); toggle.classList.remove("hidden");
+    if (task.pending) {
+      host.innerHTML = `<div class="git-explorer-heading"><h2>源代码管理</h2></div><div class="git-empty" role="status">${escapeHTML(task.repositoryPath)}<br>正在创建任务…</div>`;
+      return;
+    }
     const repoOptions = repositories.map((repo) => `<option value="${escapeHTML(repo.path)}" ${repo.path === selected ? "selected" : ""}>${escapeHTML(repo.path === "." ? repo.name : repo.path)}</option>`).join("");
     host.innerHTML = `<div class="git-explorer-heading"><h2>源代码管理</h2><button type="button" data-scan title="重新扫描仓库" aria-label="重新扫描仓库" ${busy || loading ? "disabled" : ""}>↻</button></div>
       ${error ? `<div class="git-error" role="alert">${escapeHTML(error)}</div>` : ""}
@@ -291,7 +295,7 @@ export function createGitExplorer({ api, confirm }) {
       if (dialog.open) dialog.close();
       document.body.classList.remove("git-drawer-open");
       render();
-      if (task) void scan();
+      if (task && !task.pending) void scan();
     },
   };
 }

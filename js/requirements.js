@@ -2,8 +2,9 @@ import { requirementEditor } from "./requirement-content.js";
 import { runButtonRequest } from "./request-button.js";
 
 const priorityLabels = { high: "P0", normal: "P1", low: "P2" };
-const inputNames = ["title", "sourceUrl", "priority", "dueDate"];
+const inputNames = ["title", "sourceUrl", "dingTalkProjectUrl", "priority", "dueDate"];
 const documentLinkIcon = "M10 13a4 4 0 0 0 6 .4l4-4a4 4 0 0 0-6-6l-2 2m2 5a4 4 0 0 0-6-.4l-4 4a4 4 0 0 0 6 6l2-2";
+const projectHammerIcon = "M14.5 3.5 20.5 9.5 18.5 11.5 15.5 8.5 8.5 15.5 10.5 17.5 7.5 20.5 3.5 16.5 6.5 13.5 8.5 15.5 15.5 8.5 12.5 5.5 14.5 3.5Z";
 const timeFormat = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" });
 
 export function requirementViews({ api, setStatusRoute, createTask, describeTask, positionLiquidSelection, renderNumberedPages, timeAgo, renderMarkdown, readAttachments }) {
@@ -93,20 +94,31 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
 
   function documentAction(url) {
     const source = sourceLink(url);
-    if (!source) return null;
     const label = "打开原始需求文档";
-    source.className = "requirement-icon-action";
-    source.title = label;
-    source.setAttribute("aria-label", label);
-    source.append(actionIcon(documentLinkIcon));
-    return source;
+    if (source) {
+      source.className = "requirement-icon-action";
+      source.title = label;
+      source.setAttribute("aria-label", label);
+      source.append(actionIcon(documentLinkIcon));
+      return source;
+    }
+    const unavailable = document.createElement("button");
+    unavailable.type = "button";
+    unavailable.className = "requirement-icon-action is-unavailable";
+    unavailable.disabled = true;
+    unavailable.title = "该需求无需求链接";
+    unavailable.setAttribute("aria-label", unavailable.title);
+    unavailable.append(actionIcon(documentLinkIcon));
+    return unavailable;
   }
 
   function requirementActions(item, fromList = false) {
     const actions = document.createElement("div");
     actions.className = "requirement-actions";
     const source = documentAction(item.sourceUrl);
-    if (source) actions.append(source);
+    actions.append(source);
+    const project = sourceLink(item.dingTalkProjectUrl);
+    if (project) { project.className = "requirement-icon-action"; project.title = "打开钉钉项目"; project.setAttribute("aria-label", "打开钉钉项目"); project.append(actionIcon(projectHammerIcon)); actions.append(project); }
     const remove = iconAction("删除需求", "M4 7h16M9 7V4h6v3m3 0-1 14H7L6 7m4 4v6m4-6v6", () => openDeleteDialog(item));
     remove.classList.add("requirement-delete-icon");
     if (item.taskId && !item.taskArchived) {
@@ -280,12 +292,10 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
   }
 
   function requirementStatus(item) {
-    if (item.taskArchived) return "开发已归档";
     return item.taskId ? "已转开发" : "待处理";
   }
 
   function requirementStatusClass(item) {
-    if (item.taskArchived) return "state archived";
     return item.taskId ? "state done" : "state waiting";
   }
 
@@ -456,6 +466,7 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
 
   const fieldIcons = {
     sourceUrl: documentLinkIcon,
+    dingTalkProjectUrl: projectHammerIcon,
     iterationId: "M7 3v4m10-4v4M3 10h18M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Zm2 10 2 2 4-4",
     priority: "M5 21V4m0 1c5-5 9 4 15 0v10c-6 4-10-5-15 0",
     dueDate: "M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Zm3-2v4m8-4v4M3 10h18",
@@ -644,11 +655,17 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
         session.item = { ...session.item, ...input };
         if (session === editSession && detailView.open && detailID === session.id) {
           showFormError("");
-          const source = form.querySelector(".requirement-record-meta a.requirement-icon-action");
+          const source = form.querySelector('.requirement-record-meta a[aria-label="打开原始需求文档"]');
           const updatedSource = documentAction(session.item.sourceUrl);
           if (source && updatedSource) source.replaceWith(updatedSource);
           else if (source) source.remove();
           else if (updatedSource) form.querySelector(".requirement-record-meta .requirement-actions")?.prepend(updatedSource);
+          const project = form.querySelector('.requirement-record-meta a[aria-label="打开钉钉项目"]');
+          const updatedProject = sourceLink(session.item.dingTalkProjectUrl);
+          if (updatedProject) { updatedProject.className = "requirement-icon-action"; updatedProject.title = "打开钉钉项目"; updatedProject.setAttribute("aria-label", "打开钉钉项目"); updatedProject.append(actionIcon(projectHammerIcon)); }
+          if (project && updatedProject) project.replaceWith(updatedProject);
+          else if (project) project.remove();
+          else if (updatedProject) form.querySelector(".requirement-record-meta .requirement-actions")?.prepend(updatedProject);
         }
         if (location) void loadList();
         return session.item;

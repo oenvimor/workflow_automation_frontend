@@ -1,9 +1,9 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f5f6f8"><meta name="description" content="Codex 本机研发工作流工作台"><title>本地开发工作流</title><link rel="icon" type="image/svg+xml" href="/favicon.svg"><link rel="stylesheet" href="/css/style.css"></head>
-<body><div class="app-shell">
+<body class="route-loading"><div class="app-shell">
   <aside class="sidebar"><div class="brand"><div class="brand-mark">W</div><div class="brand-text"><strong>Workflow</strong><span>本机开发工作台</span></div><button type="button" class="sidebar-settings" id="openSettings" aria-label="设置" title="设置" aria-haspopup="dialog" aria-controls="settingsDialog" aria-expanded="false"><svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M9.4 2.5h5.2l.7 2.7 1.4.8 2.7-.8 2.6 4.5-2 1.9v1.6l2 1.9-2.6 4.5-2.7-.8-1.4.8-.7 2.7H9.4l-.7-2.7-1.4-.8-2.7.8L2 15.1l2-1.9v-1.6L2 9.7l2.6-4.5 2.7.8 1.4-.8.7-2.7ZM12 8.8a3.6 3.6 0 1 0 0 7.2 3.6 3.6 0 0 0 0-7.2Z"/></svg></button></div>
     <nav class="workbench-nav" data-restoring aria-label="工作台导航">
-      <a class="workbench-nav-heading" id="navDashboard" href="#/dashboard" data-page-link aria-current="page">
+      <a class="workbench-nav-heading" id="navDashboard" href="#/dashboard" data-page-link>
         <svg class="workbench-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 10h18M10 10v11"/></svg><span>仪表盘</span>
       </a>
       <div class="workbench-nav-group" role="group" aria-labelledby="tasksNavHeading">
@@ -36,6 +36,9 @@
     <script>
       (() => {
         const nav = document.currentScript.previousElementSibling;
+        const routeSection = location.hash.match(/^#\/(tasks|archives|requirements|iterations)(?:\/|\?|$)/)?.[1];
+        const currentID = ({ tasks: "navTasks", archives: "navArchives", requirements: "navRequirements", iterations: "navIterations" })[routeSection] || "navDashboard";
+        document.getElementById(currentID)?.setAttribute("aria-current", "page");
         for (const button of nav.querySelectorAll("button[aria-controls]")) {
           const group = document.getElementById(button.getAttribute("aria-controls"));
           const key = "workflow.navigation." + group.id;
@@ -128,7 +131,7 @@
     <section id="listPage" class="hidden"><div class="intro-row"><div><h2>任务</h2><p>在一个地方跟进 Codex 开发任务、阶段和需要你处理的事项。</p></div><div class="list-heading-actions"><div class="updated" id="taskCount">0 个任务</div><button class="button primary" type="button" id="newTask">＋ 新建任务</button></div></div><form class="list-filters" id="taskListFilters" autocomplete="off"><label>状态<select id="taskStatusFilter"><option value="all">全部</option><option value="created">已创建</option><option value="running">进行中</option><option value="waiting">待处理</option><option value="done">已完成</option></select></label><label>名称<input id="taskNameSearch" type="search" placeholder="搜索任务名称" maxlength="200"></label></form><div id="taskListContent"><div class="task-table card"><div class="table-head"><div class="task-column-heading">任务名称<span class="task-column-resize" data-task-column="title" role="separator" tabindex="0" aria-label="调整任务名称列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div><div class="task-column-heading">仓库<span class="task-column-resize" data-task-column="repo" role="separator" tabindex="0" aria-label="调整仓库列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div><div class="task-column-heading">分组<span class="task-column-resize" data-task-column="group" role="separator" tabindex="0" aria-label="调整分组列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div><div class="task-column-heading">当前阶段<span class="task-column-resize" data-task-column="phase" role="separator" tabindex="0" aria-label="调整当前阶段列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div><div class="task-column-heading">状态<span class="task-column-resize" data-task-column="status" role="separator" tabindex="0" aria-label="调整状态列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div><div class="task-column-heading">更新时间<span class="task-column-resize" data-task-column="time" role="separator" tabindex="0" aria-label="调整更新时间列宽" aria-orientation="vertical" aria-valuemin="64" aria-valuemax="1200"></span></div></div><div id="taskRows"></div><div class="empty hidden" id="empty"><div class="empty-icon">⌘</div><h3>从一个开发任务开始</h3><p>选择本地仓库并描述需求，工作台会把任务交给 Codex。</p><button class="button primary" id="emptyNew">创建第一个任务</button></div></div><nav class="task-pagination" aria-label="任务分页"><label for="taskPageSize">每页</label><select id="taskPageSize"><option value="10">10 条</option><option value="20">20 条</option><option value="50">50 条</option><option value="100">100 条</option></select><div id="taskPages" class="task-pages"></div></nav></div></section>
     <section id="archivePage" class="hidden" aria-label="归档管理">
       <div class="intro-row"><div><h2>已归档任务</h2><p>按分组查看、移动或恢复已归档的开发任务。</p></div><div class="updated" id="archivedTaskCount">0 个任务</div></div>
-      <div id="archiveFilterBar" class="archive-filter-bar"><div class="archive-picker" id="archiveFilterPicker"></div><button type="button" class="button" id="manageArchiveGroups">管理分组</button><button type="button" class="button" id="moveSelectedArchives">批量操作</button></div>
+      <div id="archiveFilterBar" class="archive-filter-bar"><button type="button" class="button archive-trash-shortcut" id="archiveTrashShortcut" aria-label="打开回收站" title="回收站">回收站</button><div class="archive-picker" id="archiveFilterPicker"></div><button type="button" class="button" id="manageArchiveGroups">管理分组</button><button type="button" class="button" id="moveSelectedArchives">批量操作</button></div>
       <div class="archive-filter-bar" id="archiveSelectionBar" role="group" aria-label="归档任务选择" hidden><label id="archiveSelectPageControl" hidden><input type="checkbox" id="archiveSelectPage">全选</label><button type="button" class="button" id="cancelArchiveSelection" hidden>取消选择</button><span id="archiveSelectionCount" class="updated" role="status"></span></div>
     </section>
     <section id="iterationsPage" class="hidden" aria-label="迭代管理"></section>
@@ -240,6 +243,11 @@
           <label for="requirementDocumentURL">原始需求文档链接</label>
           <button type="button" class="requirement-field-value" aria-label="修改原始需求文档链接" hidden></button>
           <input id="requirementDocumentURL" name="sourceUrl" type="url" maxlength="2048" placeholder="https://">
+        </div>
+        <div class="requirement-field" data-requirement-field="dingTalkProjectUrl">
+          <label for="requirementDingTalkProjectURL">钉钉项目链接</label>
+          <button type="button" class="requirement-field-value" aria-label="修改钉钉项目链接" hidden></button>
+          <input id="requirementDingTalkProjectURL" name="dingTalkProjectUrl" type="url" maxlength="2048" placeholder="https://">
         </div>
         <div class="requirement-field" data-requirement-field="priority">
           <label for="requirementPrioritySelect">优先级</label>

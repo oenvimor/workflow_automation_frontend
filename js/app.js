@@ -178,6 +178,7 @@ function conversationText(message) {
 
     if (text.startsWith("按任务上下文中的用户确认意见修复测试部署失败")) return "确认修复部署失败";
     if (text.startsWith("用户已确认启动开发")) return stageActionText.development;
+    if (text.startsWith("只读总审查：")) return "全部子需求已审核，开始总 Code Review";
     if (text.startsWith("请审查本任务当前代码差异。")) return stageActionText.review;
     if (text.startsWith("工作台自动发布指令：") && phase === "release_apifox") return stageActionText.release;
     if (text.startsWith("本轮风险整改意见：") || text.startsWith("重试本轮风险整改：")) return stageActionText.riskFix;
@@ -495,12 +496,18 @@ const messageTimeFormat = new Intl.DateTimeFormat("zh-CN", {
 });
 
 function conversationFooterHTML(message, text) {
-  if (message.streaming || (message.role === "codex" && !text && !message.images?.length && !message.imagePreviews?.length)) return "";
+  if (message.streaming) return "";
   const stamp = message.createdAt ? new Date(message.createdAt) : null;
   const time = stamp && !Number.isNaN(stamp.getTime())
     ? `<time datetime="${stamp.toISOString()}">${messageTimeFormat.format(stamp)}</time>`
     : '<span>时间未记录</span>';
-  return `<div class="conversation-meta"${text ? ` data-copy-text="${escapeHTML(text)}"` : ""}>${time}${text ? copyButton("复制消息文本", "copy-message") : ""}</div>`;
+  const tokens = Number.isSafeInteger(message.tokens) ? message.tokens.toLocaleString("zh-CN") : "暂无数据";
+  const cached = Number.isSafeInteger(message.cachedInputTokens) ? message.cachedInputTokens.toLocaleString("zh-CN") : "暂无数据";
+  const quota = Number.isInteger(message.quotaPercent)
+    ? (message.quotaPercent === 0 ? "&lt;1%" : `约 ${message.quotaPercent}%`) : "暂无数据";
+  const usage = message.role === "codex"
+    ? `<span class="conversation-token-usage" title="Token 总量包含命中缓存的输入。按本轮执行前后账户 5 小时额度的变化估算，并发任务可能影响结果">消耗 Token ${tokens} · 命中缓存 ${cached} · 预估额度消耗 ${quota}</span>` : "";
+  return `<div class="conversation-meta"${text ? ` data-copy-text="${escapeHTML(text)}"` : ""}>${time}${text ? copyButton("复制消息文本", "copy-message") : ""}${usage}</div>`;
 }
 
 function conversationBodyHTML(message, text, index) {
@@ -547,13 +554,14 @@ function conversationHTML(conversation = state.conversation, historical = false)
     if (message.role === "system" && text === "工作台自动续跑开发") continue;
     if (!text && !message.failure && !message.streaming && !message.steps?.length && !message.images?.length && !message.imagePreviews?.length && !message.documents?.length && !message.activities?.length && message.elapsedSeconds == null) continue;
     const previous = grouped.at(-1);
-    if (message.role === "codex" && previous?.message.role === "codex") {
+    if (message.role === "codex" && previous?.message.role === "codex" &&
+        previous.message.turnId === message.turnId) {
       const parts = text.startsWith(previous.text) ? text : previous.text.endsWith(text) ? previous.text : [previous.text, text].filter(Boolean).join("\n\n");
       const steps = new Map([...(previous.message.steps || []), ...(message.steps || [])].map((step) => [step.id, step]));
       previous.text = replyTextWithoutProgress(parts, [...(previous.message.activities || []), ...(message.activities || [])]);
       const prior = previous.message;
       previous.message = {
-        ...message, failure: message.failure || prior.failure, steps: [...steps.values()], liveSteps: message.steps || [],
+        ...message, tokens: message.tokens ?? prior.tokens, cachedInputTokens: message.cachedInputTokens ?? prior.cachedInputTokens, quotaPercent: message.quotaPercent ?? prior.quotaPercent, failure: message.failure || prior.failure, steps: [...steps.values()], liveSteps: message.steps || [],
         activities: [...(prior.activities || []), ...(message.activities || [])],
         priorElapsedSeconds: prior.elapsedSeconds,
         elapsedSeconds: message.streaming || (prior.elapsedSeconds == null && message.elapsedSeconds == null)
@@ -628,7 +636,8 @@ function splitProgressHTML(task) {
   const completed = items.filter((item) => item.review).length;
   const active = split.state === "executing" ? items[split.current] : null;
   const status = active ? `正在处理第 ${split.current + 1} / ${items.length} 项`
-    : split.state === "ready_to_release" ? "待统一发布"
+    : split.state === "overall_review" ? "总体验收与代码审查"
+    : split.state === "ready_to_release" ? (split.overallApproved ? "待统一发布" : "待总审查")
       : split.state === "releasing" ? "子需求已全部审核"
         : items.length ? `共 ${items.length} 项，等待确认拆分` : "正在分析如何拆分";
   return `<details class="workspace-panel split-progress" data-workspace-card="split">
@@ -717,8 +726,12 @@ function renderConversation(forceBottom = false, restoredTop = null) {
   const atBottom = list.scrollHeight - list.clientHeight - previousTop < 16;
   const expandedRequirements = new Set([...list.querySelectorAll(".conversation-long-requirement[open]")]
     .map((entry) => entry.dataset.requirementMessage));
-  list.innerHTML = state.conversationError
-    ? `${conversationHTML()}<div class="form-error">无法从 Codex 读取会话：${escapeHTML(state.conversationError)}</div>`
+  const occupied = state.selected?.sessionOccupied;
+  const environment = { stable: "稳定版", iteration: "迭代版" }[state.selected?.sessionEnvironment] || "其他版本环境";
+  const warning = occupied ? `已有会话占用（${environment}），请退出其他会话后继续`
+    : state.conversationError && `无法从 Codex 读取会话：${state.conversationError}`;
+  list.innerHTML = warning
+    ? `${conversationHTML()}<div class="form-error">${escapeHTML(warning)}</div>`
     : conversationHTML() || (state.conversationLoading ? '<div class="task-sub">正在加载会话…</div>' : '<div class="task-sub">会话中暂无消息</div>');
   if (!state.activeStreamMessage?.streaming) {
     if (state.codexRestarting) list.insertAdjacentHTML("beforeend", thinkingHTML("正在恢复会话"));
@@ -963,6 +976,10 @@ function startConversationStream(taskID) {
       if (state.activeStreamMessage) {
         state.activeStreamMessage.createdAt = messageTime;
         state.activeStreamMessage.failure = update.failure;
+        state.activeStreamMessage.turnId = update.turnId;
+        state.activeStreamMessage.tokens = update.tokens;
+        state.activeStreamMessage.cachedInputTokens = update.cachedInputTokens;
+        state.activeStreamMessage.quotaPercent = update.quotaPercent;
         state.activeStreamMessage.streaming = false;
         state.activeStreamMessage.reconnect = null;
         if (state.activeStreamMessage.startedAt) state.activeStreamMessage.elapsedSeconds = turnElapsed(state.activeStreamMessage.startedAt, new Date(messageTime).getTime());
@@ -1331,7 +1348,7 @@ function needsUserAction(task) {
 }
 
 function taskState(task) {
-  if (isArchived(task)) return ["已归档", "archived", "—"];
+  if (isArchived(task)) return task.archiveGroupId === trashArchiveGroupID ? ["已回收", "recycled", "↺"] : ["已归档", "archived", "—"];
   if (isCompleted(task)) return ["已完成", "done", "✓"];
   if (task.codexActive && !needsUserAction(task)) return ["进行中", "running", "↻"];
   if (task.status === "paused") return ["已暂停", "paused", "Ⅱ"];
@@ -1385,7 +1402,8 @@ async function refreshVisibleTasks() {
   const { id, phase, status } = state.selected;
   const releaseRunning = phase === "release" && status === "running";
   const eventsVisible = $("#workspaceDetails")?.getClientRects().length;
-  if ((!releaseRunning && !eventsVisible) || state.taskPollID === id) return;
+  const startingSession = phase === "plan" && status === "running" && !state.selected.codexThreadId;
+  if ((!startingSession && !releaseRunning && !eventsVisible) || state.taskPollID === id) return;
   state.taskPollID = id;
   try {
     await refreshSelectedTask(id, { background: true });
@@ -1525,6 +1543,7 @@ function renderRows() {
   const tasks = state.tasks.filter((task) => {
     if (state.filter === "archived") {
       if (!isArchived(task)) return false;
+      if (keyword && !task.title.toLowerCase().includes(keyword)) return false;
       if (state.archiveGroupFilter === "all") return true;
       const group = task.archiveGroupId || defaultArchiveGroup.id;
       return group === state.archiveGroupFilter ||
@@ -1542,6 +1561,20 @@ function renderRows() {
     return bWaiting - aWaiting || (new Date(b.updatedAt).getTime() || 0) - (new Date(a.updatedAt).getTime() || 0);
 	});
   const showingArchives = state.filter === "archived";
+  const showingTrash = showingArchives && state.archiveGroupFilter === trashArchiveGroupID;
+  $("#archivePage").dataset.archiveGroup = showingTrash ? "trash" : "other";
+  $("#archiveFilterPicker").hidden = showingTrash;
+  $("#manageArchiveGroups").hidden = showingTrash;
+  $("#moveSelectedArchives").hidden = showingTrash;
+  const trashShortcut = $("#archiveTrashShortcut");
+  trashShortcut.textContent = showingTrash ? "返回" : "回收站";
+  trashShortcut.setAttribute("aria-label", showingTrash ? "返回归档分组" : "打开回收站");
+  trashShortcut.title = showingTrash ? "返回归档分组" : "回收站";
+  const archiveHeadings = $("#taskListContent .table-head")?.children;
+  if (archiveHeadings?.length >= 6) {
+    archiveHeadings[3].firstChild.textContent = showingTrash ? "待回收剩余时间" : "当前阶段";
+    archiveHeadings[4].hidden = showingTrash;
+  }
   if (!showingArchives || selectedArchiveGroup !== state.archiveGroupFilter) {
     archiveSelectionMode = false;
     selectedArchives.clear();
@@ -1553,7 +1586,7 @@ function renderRows() {
   }
   $(showingArchives ? "#archivedTaskCount" : "#taskCount").textContent = `${tasks.length} 个任务`;
   const pageCount = Math.ceil(tasks.length / state.taskPageSize);
-  const pageKey = taskPageKey();
+  const pageKey = `${taskPageKey()}:${keyword}`;
   state.taskPage = Math.min(state.taskPagesByFilter.get(pageKey) || 1, Math.max(1, pageCount));
   if (state.taskPagesByFilter.has(pageKey)) state.taskPagesByFilter.set(pageKey, state.taskPage);
   const pageStart = (state.taskPage - 1) * state.taskPageSize;
@@ -1619,7 +1652,7 @@ function renderRows() {
     const repository = row.querySelector(".repo");
     repository.textContent = task.repositoryPath;
     repository.title = task.repositoryPath;
-    row.querySelector(".phase").textContent = phaseLabels[displayPhase(task.phase)] || task.phase;
+    row.querySelector(".phase").textContent = showingTrash ? trashRetentionRemaining(task.archivedAt) : phaseLabels[displayPhase(task.phase)] || task.phase;
     const status = row.querySelector(".state");
     status.className = `state ${style}`;
     status.querySelector("i").textContent = icon;
@@ -1648,9 +1681,18 @@ function renderRows() {
   positionTaskSelections();
 }
 
+function trashRetentionRemaining(archivedAt) {
+  const startedAt = new Date(archivedAt).getTime();
+  if (!Number.isFinite(startedAt)) return "时间未知";
+  const remaining = Math.max(0, 7 * 24 * 60 * 60 * 1000 - (Date.now() - startedAt));
+  const days = Math.floor(remaining / 86400000);
+  const hours = Math.floor((remaining % 86400000) / 3600000);
+  return days ? `还剩 ${days} 天 ${hours} 小时` : `还剩 ${hours} 小时`;
+}
+
 function openTask(id, section = state.filter === "archived" ? "archives" : "tasks") {
   const query = section === "archives"
-    ? (state.archiveGroupFilter === "all" ? "?group=all" : "")
+    ? (state.archiveGroupFilter === "all" ? "?group=all" : state.archiveGroupFilter === trashArchiveGroupID ? "?group=trash" : "")
     : "?status=" + encodeURIComponent(activeTaskFilter);
   return navigate("#/" + section + "/" + encodeURIComponent(id) + query);
 }
@@ -2000,6 +2042,12 @@ function setPage(section, title, archiveNavigation = section === "archivePage") 
   }
 }
 
+function settleInitialRoute(promise, route = activeRouteHash) {
+  return Promise.resolve(promise).finally(() => {
+    if (activeRouteHash === route) document.body.classList.remove("route-loading");
+  });
+}
+
 function showTaskWorkspace(archiveNavigation = false) {
   $("#backToTasks").textContent = archiveNavigation ? "← 归档管理" : "← 所有任务";
   setPage("workspacePage", "任务工作区", archiveNavigation);
@@ -2049,7 +2097,7 @@ function renderRoute() {
     }
     setPage("dashboardPage", "仪表盘");
     $("#globalError").classList.add("hidden");
-    return dashboard.load();
+    return settleInitialRoute(dashboard.load());
   }
   if (section === "requirements" || section === "iterations") {
     const iterationPage = section === "iterations";
@@ -2062,7 +2110,7 @@ function renderRoute() {
       history.replaceState(null, "", activeRouteHash);
     }
     $("#globalError").classList.add("hidden");
-    if (!iterationPage) return requirements.show(id, params.get("status"), iterationId);
+    if (!iterationPage) return settleInitialRoute(requirements.show(id, params.get("status"), iterationId));
     if (!params.has("iterationId")) {
       const route = activeRouteHash;
       $("#iterationToolbar").hidden = false;
@@ -2070,7 +2118,7 @@ function renderRoute() {
       $("#requirementTable").hidden = true;
       $("#requirementPagination").hidden = true;
       $("#newRequirement").hidden = true;
-      return iterations.load("").then((items) => {
+      return settleInitialRoute(iterations.load("").then((items) => {
         if (activeRouteHash !== route) return;
         const latest = items?.[0]?.id || "";
         const loading = requirements.show(id, params.get("status") || "all", latest, true);
@@ -2081,13 +2129,13 @@ function renderRoute() {
           history.replaceState(null, "", activeRouteHash);
         }
         return loading;
-      });
+      }));
     }
-    return Promise.all([requirements.show(id, params.get("status"), iterationId, true), iterations.load(iterationId)]);
+    return settleInitialRoute(Promise.all([requirements.show(id, params.get("status"), iterationId, true), iterations.load(iterationId)]));
   }
   const showingArchives = section === "archives";
-  if (showingArchives && params.get("group") === "all") {
-    state.archiveGroupFilter = "all";
+  if (showingArchives && ["all", trashArchiveGroupID].includes(params.get("group"))) {
+    state.archiveGroupFilter = params.get("group");
     archiveSelectionInitialized = true;
   }
   if (!showingArchives && params.has("status")) {
@@ -2102,15 +2150,25 @@ function renderRoute() {
   if ((section === "tasks" || showingArchives) && id) {
     showTaskWorkspace(showingArchives);
     routeTaskRequest = new AbortController();
-    return loadRoutedTask(id, routeTaskRequest.signal);
+    return settleInitialRoute(loadRoutedTask(id, routeTaskRequest.signal));
   }
   const listSection = showingArchives ? "archivePage" : "listPage";
   const container = document.getElementById(listSection);
   const listContent = $("#taskListContent");
   if (listContent.parentElement !== container) container.append(listContent);
+  if (showingArchives) {
+    const requestedRoute = activeRouteHash;
+    $("#archivePage").classList.add("hidden");
+    return settleInitialRoute(Promise.all([refreshTasks(), refreshArchiveGroups()]).then(() => {
+      if (activeRouteHash !== requestedRoute) return;
+      renderArchiveGroupOptions();
+      setPage("archivePage", "归档管理");
+      renderRows();
+    }));
+  }
   setPage(listSection, showingArchives ? "归档管理" : "任务列表");
   renderRows();
-  return refreshTasks();
+  return settleInitialRoute(refreshTasks());
 }
 
 function openCreateTask(item) {
@@ -2142,7 +2200,7 @@ const requirements = requirementViews({
   describeTask(item) {
     const phase = phaseLabels[displayPhase(item.taskPhase)] || item.taskPhase;
     const status = item.taskStatus || item.taskArchived
-      ? taskState({ phase: item.taskPhase, status: item.taskStatus, archivedAt: item.taskArchived })
+      ? taskState({ phase: item.taskPhase, status: item.taskStatus, archivedAt: item.taskArchived, archiveGroupId: item.taskArchiveGroupId })
       : [];
     return { phase, status };
   },
@@ -2256,6 +2314,7 @@ async function refreshSelectedTask(taskID, { manual = false, background = false 
       }
     }
     renderWorkspace();
+    if (!previousTask.codexThreadId && task.codexThreadId) void loadTaskConversation(taskID);
     if (justCompleted) celebrateTaskCompletion();
   } catch (error) {
     if (manual) throw error;
@@ -3298,7 +3357,50 @@ ${changes}`,
   if (wasOpen) void show(true);
 }
 
+function splitStageResultHTML(task, phase) {
+  const split = task.result?.splitWorkflow;
+  const items = split?.items || [];
+  const count = items.length;
+  const rows = items.map((item) => {
+    const review = item.review || {};
+    let body = "";
+    if (phase === "plan") {
+      body = review.approvedPlan || review.initialApprovedPlan || "";
+    } else if (phase === "development" || phase === "dev_review") {
+      const report = review.developmentReport || {};
+      const changes = review.changes || report.changes || [];
+      const checks = review.checks || report.checks || [];
+      body = [
+        review.developmentSummary && `开发总结：${review.developmentSummary}`,
+        report.implementation && `实现说明：${report.implementation}`,
+        changes.length && `改动：${changes.map(({ file, summary }) => `${file}${summary ? `：${summary}` : ""}`).join("；")}`,
+        checks.length && `验证：${checks.join("；")}`,
+      ].filter(Boolean).join("\n\n");
+    } else if (phase === "code_review") {
+      body = [review.reviewSummary, review.checks?.length && `检查结果：${review.checks.join("；")}`].filter(Boolean).join("\n\n");
+    } else if (phase === "risk_review") {
+      const risks = review.risks || [];
+      body = [review.reviewSummary, risks.length && `风险处置：${risks.map((risk) => `${risk.title}（${risk.status === "fixed" ? "已整改" : risk.status === "accepted" ? "已接受" : "待处理"}）`).join("；")}`].filter(Boolean).join("\n\n");
+    } else if (phase === "release" || phase === "done") {
+      body = review.releaseSteps?.length
+        ? review.releaseSteps.map((step) => `${step.name || step.id}（${step.status || "无记录"}）`).join("；")
+        : "统一发布流程在所有子需求审核完成后执行。";
+    }
+    return `<section class="split-stage-summary"><h3>${escapeHTML(item.title)}</h3>${body
+      ? `<div class="conversation-text">${renderMarkdown(body)}</div>`
+      : '<p class="task-sub">此需求没有留存该阶段总结。</p>'}</section>`;
+  }).join("");
+  const overallSummary = phase === "code_review"
+    ? task.result?.codeReviewResult?.summary || task.result?.reviewSummary
+    : phase === "risk_review" ? task.result?.reviewSummary : "";
+  const overall = overallSummary
+    ? `<section class="split-stage-summary split-overall-summary"><h3>全部 ${count} 个需求 · 总审查</h3><div class="conversation-text">${renderMarkdown(overallSummary)}</div></section>`
+    : "";
+  return `<div class="split-stage-summaries"><p class="task-sub">共 ${count} 个需求 · ${phaseLabels[phase]}操作总结</p>${rows}${overall}</div>`;
+}
+
 function stageResultHTML(task, phase) {
+  if (task.result?.splitWorkflow?.items?.length) return splitStageResultHTML(task, phase);
   const result = task.result || {};
   const markdown = (value, options) => value ? `<div class="conversation-text">${renderMarkdown(value, options)}</div>` : "";
   const list = (title, items) => items?.length ? `<div><strong>${title}</strong><ul>${items.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul></div>` : "";
@@ -3368,18 +3470,19 @@ function completedTaskSummaryHTML(task) {
 }
 
 function completedResultCardsHTML(task, releaseDetailsOpen) {
+  const splitMode = Boolean(task.result?.splitWorkflow?.items?.length);
   const results = [
     ["risk_review", "CR 风险审核结果"],
     ["development", "开发结果"],
     ["plan", "Plan 最终方案"],
   ];
-  return `<details class="workspace-panel completed-result-card" data-workspace-card="summary">
+  return `${splitMode ? "" : `<details class="workspace-panel completed-result-card" data-workspace-card="summary">
     <summary class="panel-title">任务总结</summary>
-    <div class="panel-body">${completedTaskSummaryHTML(task)}</div>
-  </details>` + renderReleasePanel(task, releaseDetailsOpen) + results.map(([phase, title]) => `<details class="workspace-panel completed-result-card" data-workspace-card="${phase}">
+      <div class="panel-body">${completedTaskSummaryHTML(task)}</div>
+  </details>`}` + results.map(([phase, title]) => `<details class="workspace-panel completed-result-card" data-workspace-card="${phase}">
     <summary class="panel-title">${title}</summary>
     <div class="panel-body result-summary">${stageResultHTML(task, phase)}</div>
-  </details>`).join("");
+  </details>`).join("") + renderReleasePanel(task, releaseDetailsOpen);
 }
 
 function animateExpansion(element) {
@@ -3393,10 +3496,11 @@ function animateExpansion(element) {
 function selectWorkspaceCard(center, key = "") {
   if (center.dataset.activeCard === key) return;
   center.dataset.activeCard = key;
-  const keepHeaders = Boolean(center.querySelector(':scope > [data-workspace-card="split"]'));
   for (const card of center.querySelectorAll(":scope > [data-workspace-card]")) {
     const open = card.dataset.workspaceCard === key;
-    card.hidden = !keepHeaders && Boolean(key) && !open;
+    const completed = card.matches(".completed-result-card");
+    card.hidden = Boolean(key) && !open;
+    if (completed) card.classList.toggle("is-focused", open);
     if (card.dataset.workspaceCard === "conversation") {
       card.classList.toggle("is-collapsed", !open);
       card.querySelector(".conversation-toggle").setAttribute("aria-expanded", String(open));
@@ -3506,9 +3610,10 @@ function renderWorkspace({ entering = false } = {}) {
   const inRelease = !completed && task.phase === "release";
   const split = task.result?.splitWorkflow;
   const waitingForSplitRelease = split?.state === "ready_to_release";
+  const needsOverallReview = waitingForSplitRelease && !split.overallApproved;
   const splitRiskLabel = split?.state === "executing"
-    ? (split.current + 1 < split.items.length ? "确认当前项并分析下一项" : "确认当前项并汇总发布")
-    : "";
+    ? (split.current + 1 < split.items.length ? "确认当前项并分析下一项" : "确认当前项并开始总审查")
+    : split?.state === "overall_review" ? "确认总审查并进入待发布" : "";
   const workspacePhase = completed ? "done" : task.phase;
   const selectedCodexMode = selectedWorkMode(task);
   const inPlan = displayPhase(task.phase) === "plan";
@@ -3541,14 +3646,11 @@ function renderWorkspace({ entering = false } = {}) {
   const phaseRetry = ["ready", "stage_failed", "codex_error", "needs_review", "paused"].includes(task.status);
   const phaseSteps = phaseBarHTML(task);
 
-  const sessionEnvironment = task.sessionEnvironment === "stable" ? "稳定版" : task.sessionEnvironment === "iteration" ? "迭代版" : "其他版本环境";
-  const blocker = task.sessionOccupied
-    ? `<div class="error-banner">已有会话占用（${sessionEnvironment}），请退出其他会话后继续</div>`
-    : task.status === "persistence_error"
+  const blocker = task.status === "persistence_error"
       ? '<div class="error-banner">任务状态未能可靠保存。请检查 MySQL 后重新加载任务。</div>' : "";
   const inArchiveTrash = task.archiveGroupId === trashArchiveGroupID;
   const archivedNotice = inArchiveTrash
-    ? '<div class="archive-notice">任务已移入垃圾箱，无法恢复，移入 7 天后自动删除。</div>' : isArchived(task)
+    ? '<div class="archive-notice">任务已移入垃圾箱，移入 7 天后自动删除。到期前可恢复。</div>' : isArchived(task)
     ? '<div class="archive-notice">任务已归档。Codex 会话没有停止；恢复任务后可以继续操作。</div>' : "";
   const releaseChatAvailable = canDiscussRelease(task);
   const completedChat = releaseChatAvailable && task.phase === "done";
@@ -3598,9 +3700,9 @@ function renderWorkspace({ entering = false } = {}) {
 
   const currentPlan = task.result?.approvedPlan || task.result?.summary;
   const result = waitingForSplitRelease
-    ? `<details open class="workspace-panel" data-workspace-card="release"><summary class="panel-title">待统一发布</summary>
-      <div class="panel-body result-summary"><p>全部 ${split.items.length} 项已审核。统一发布将执行现有发布流程。</p>
-      ${!isArchived(task) ? '<button type="button" class="button primary" data-approval="start_split_release">开始统一发布</button>' : ""}</div></details>`
+    ? `<details open class="workspace-panel" data-workspace-card="release"><summary class="panel-title">${needsOverallReview ? "待总审查" : "待统一发布"}</summary>
+      <div class="panel-body result-summary"><p>全部 ${split.items.length} 项已审核。${needsOverallReview ? "请先审查本次任务的全部改动。" : "总审查已确认，可以统一发布。"}</p>
+      ${!isArchived(task) ? `<button type="button" class="button primary" data-approval="start_split_release">${needsOverallReview ? "开始总审查" : "开始统一发布"}</button>` : ""}</div></details>`
     : inRelease ? renderReleasePanel(task, releaseDetailsOpen) : `<details class="workspace-panel task-results" data-workspace-card="result"><summary class="panel-title">${inRiskReview ? "CR结果与审核" : "任务结果与审核"}</summary><div class="panel-body result-summary">
     ${!inRiskReview && task.result?.developmentSummary ? `<p><strong>开发总结：</strong>${escapeHTML(task.result.developmentSummary)}</p>` : ""}
     ${!inRiskReview && developmentReport?.implementation ? `<div class="result-plan result-implementation"><strong>当前实现</strong><div class="conversation-text">${renderMarkdown(developmentReport.implementation, { hideResultHeadings: true })}</div></div>` : ""}
@@ -3646,7 +3748,7 @@ function renderWorkspace({ entering = false } = {}) {
     <summary class="panel-title">全局需求分析</summary>
     <div class="panel-body conversation-text">${renderMarkdown(split.globalAnalysis)}</div>
   </details>` : "";
-  const defaultCard = completed ? "summary"
+  const defaultCard = completed ? (split?.items?.length ? "risk_review" : "summary")
     : cardGroup === "conversation" && split?.state === "review" && globalAnalysis ? "global-analysis" : cardGroup;
   const previousCard = previousCenter?.dataset.activeCard;
   const previousCardAvailable = previousCard !== "split" && previousCard !== "global-analysis" ||
@@ -3660,7 +3762,7 @@ function renderWorkspace({ entering = false } = {}) {
     ${phaseRetry ? `<button type="button" class="button primary" id="retryPhase" ${phaseBusy ? "disabled" : ""}>重试当前阶段</button>` : ""}
     ${!split || split.state === "releasing" ? `<button type="button" class="button" id="skipPhase" ${phaseBusy ? 'disabled title="请先结束当前执行"' : ""}>跳过当前阶段</button>` : ""}` : "";
 
-  $("#workspace").innerHTML = `<div class="workspace-head"><div class="workspace-heading"><h2>${escapeHTML(task.title)}</h2><p>${escapeHTML(task.repositoryPath)}</p></div><div class="workspace-actions">${phaseActions}<button type="button" class="button" id="releaseSessionLock" title="关闭当前任务的 Codex 会话并释放写入锁" ${task.sessionOccupied || !task.codexThreadId || task.codexActive || isCodexActive() || isStartingDevelopment() ? "disabled" : ""}>释放会话写入锁</button><button type="button" class="button refresh-workspace-button" id="refreshWorkspace" aria-label="刷新" title="刷新"><span class="refresh-icon" aria-hidden="true">↻</span></button><button type="button" class="button" id="toggleWorkspaceDetails" aria-expanded="false" aria-controls="workspaceDetails">运行事件</button>${inArchiveTrash ? "" : `${isArchived(task) ? '<button type="button" class="button" id="moveArchivedTask">移动分组</button>' : ""}<button class="button ${isArchived(task) ? "" : "archive-button"}" id="toggleArchive">${isArchived(task) ? "恢复任务" : "归档任务"}</button>`}</div></div><div class="phasebar">${phaseSteps}</div>${archivedNotice}
+  $("#workspace").innerHTML = `<div class="workspace-head"><div class="workspace-heading"><h2>${escapeHTML(task.title)}</h2><p>${escapeHTML(task.repositoryPath)}</p></div><div class="workspace-actions">${phaseActions}<button type="button" class="button" id="releaseSessionLock" title="关闭当前任务的 Codex 会话并释放写入锁" ${task.sessionOccupied || !task.codexThreadId || task.codexActive || isCodexActive() || isStartingDevelopment() ? "disabled" : ""}>释放会话写入锁</button><button type="button" class="button refresh-workspace-button" id="refreshWorkspace" aria-label="刷新" title="刷新"><span class="refresh-icon" aria-hidden="true">↻</span></button><button type="button" class="button" id="toggleWorkspaceDetails" aria-expanded="false" aria-controls="workspaceDetails">运行事件</button>${isArchived(task) ? `<button type="button" class="button" id="moveArchivedTask">${inArchiveTrash ? "移出垃圾箱" : "移动分组"}</button>` : ""}<button class="button ${isArchived(task) ? "" : "archive-button"}" id="toggleArchive">${isArchived(task) ? "恢复任务" : "归档任务"}</button></div></div><div class="phasebar">${phaseSteps}</div>${archivedNotice}
     <div class="workspace-grid"><div><div id="approvalSlot">${blocker}</div>${completed ? completedResultCardsHTML(task, releaseDetailsOpen) : resultVisible ? result : ""}
       ${globalAnalysis}
       ${splitCard}
@@ -4145,8 +4247,8 @@ function visibleApprovalMessage(task, action, comment, step) {
       if (task.result?.sqlMigration?.required && !task.result.sqlMigrationApplied) return "";
       return task.result?.deploymentRepairPendingReview
         ? (task.result.apiChange ? stageActionText.release : "") : stageActionText.review;
-    case "confirm": return task.result?.splitWorkflow?.state === "executing" ? "确认当前子需求审核" : task.result?.apiChange ? stageActionText.release : "";
-    case "start_split_release": return "确认开始统一发布";
+    case "confirm": return task.result?.splitWorkflow?.state === "overall_review" ? "确认总审查并进入待发布" : task.result?.splitWorkflow?.state === "executing" ? "确认当前子需求审核" : task.result?.apiChange ? stageActionText.release : "";
+    case "start_split_release": return task.result?.splitWorkflow?.overallApproved ? "确认开始统一发布" : "开始总审查";
     case "submit_risks": return stageActionText.riskFix;
     case "confirm_sql_migration": return stageActionText.sql;
     case "resolve_conflict": return conflictConfirmationText;
@@ -4334,7 +4436,7 @@ $("#taskPageSize").addEventListener("change", (event) => {
 $("#taskPages").addEventListener("click", (event) => {
   const button = event.target.closest("[data-page-number]");
   if (!button) return;
-  state.taskPagesByFilter.set(taskPageKey(), Number(button.dataset.pageNumber));
+  state.taskPagesByFilter.set(`${taskPageKey()}:${$("#taskNameSearch").value.trim().toLowerCase()}`, Number(button.dataset.pageNumber));
   renderRows();
 });
 
@@ -4378,8 +4480,8 @@ function setupArchiveGroupPicker(host, label, onSelect, allowAll = false) {
     if (!menu.matches(":popover-open")) return;
     renderedGroups = state.archiveGroups;
     const allOption = allowAll ? option({ id: "all", name: "全部分组" }) : "";
-    menu.innerHTML = allOption + archiveSiblings().map((group) => {
-      const children = archiveSiblings(group.id);
+    menu.innerHTML = allOption + archiveSiblings().filter((group) => group.id !== trashArchiveGroupID).map((group) => {
+      const children = archiveSiblings(group.id).filter((child) => child.id !== trashArchiveGroupID);
       const open = expanded.has(group.id);
       return `<div class="archive-picker-root">${option(group)}${children.length ? `<button type="button" class="archive-disclosure" data-expand-picker-group="${escapeHTML(group.id)}" aria-expanded="${open}" aria-label="${escapeHTML(group.name)}的二级分组">▸</button>` : ""}</div>
         ${open ? `<div class="archive-picker-children">${children.map(option).join("")}</div>` : ""}`;
@@ -4447,12 +4549,30 @@ const setArchiveFilterPicker = setupArchiveGroupPicker($("#archiveFilterPicker")
   archiveSelectionInitialized = true;
   state.archiveGroupFilter = id;
   const group = state.archiveGroups.find((group) => group.id === id);
-  if (id !== "all") localStorage.setItem("workflow.archiveRootGroup", group?.parentId || id);
+  if (id !== "all") localStorage.setItem("workflow.archiveRootGroup", id);
   activeRouteHash = id === "all" ? "#/archives?group=all" : "#/archives";
   history.replaceState(null, "", activeRouteHash);
   renderArchiveGroupOptions();
   renderRows();
 }, true);
+$("#archiveTrashShortcut").addEventListener("click", () => {
+  archiveSelectionInitialized = true;
+  if (state.archiveGroupFilter !== trashArchiveGroupID) archiveReturnGroup = state.archiveGroupFilter;
+  else {
+    const remembered = localStorage.getItem("workflow.archiveRootGroup");
+    archiveReturnGroup = state.archiveGroups.some(({ id }) => id === remembered) ? remembered : defaultArchiveGroup.id;
+  }
+  if (state.archiveGroupFilter === trashArchiveGroupID) {
+    state.archiveGroupFilter = state.archiveGroups.some(({ id }) => id === archiveReturnGroup)
+      ? archiveReturnGroup : defaultArchiveGroup.id;
+    activeRouteHash = state.archiveGroupFilter === "all" ? "#/archives?group=all" : "#/archives";
+  } else {
+    state.archiveGroupFilter = trashArchiveGroupID;
+    activeRouteHash = "#/archives?group=trash";
+  }
+  history.replaceState(null, "", activeRouteHash);
+  renderRows();
+});
 const setArchiveTargetPicker = setupArchiveGroupPicker($("#archiveTargetPicker"), "选择归档分组", (id) => renderArchiveGroupOptions(id));
 
 function renderArchiveGroupOptions(targetID = archiveTargetGroup) {
@@ -4465,6 +4585,7 @@ function renderArchiveGroupOptions(targetID = archiveTargetGroup) {
 }
 
 let archiveGroupsRevision = 0;
+let archiveReturnGroup = defaultArchiveGroup.id;
 async function refreshArchiveGroups() {
   const revision = ++archiveGroupsRevision;
   const result = await api("/api/archive-groups");
@@ -4473,8 +4594,10 @@ async function refreshArchiveGroups() {
   if (!archiveSelectionInitialized) {
     archiveSelectionInitialized = true;
     const remembered = localStorage.getItem("workflow.archiveRootGroup");
-    if (archiveSiblings().some(({ id }) => id === remembered)) state.archiveGroupFilter = remembered;
+    if (state.archiveGroups.some(({ id }) => id === remembered)) state.archiveGroupFilter = remembered;
   }
+  const remembered = localStorage.getItem("workflow.archiveRootGroup");
+  if (state.archiveGroups.some(({ id }) => id === remembered)) archiveReturnGroup = remembered;
   renderArchiveGroupOptions();
   if (state.filter === "archived") renderRows();
 }
@@ -4754,14 +4877,25 @@ $("#archiveTaskForm").addEventListener("submit", (event) => {
     try {
       const moving = movingArchivedTask;
       const groupID = archiveTargetGroup;
-      if (groupID === trashArchiveGroupID) {
-        const confirmed = await confirmNearButton("#confirmArchiveTask", "移入垃圾箱？", "移入后无法恢复或移到其他分组，任务将在移入 7 天后自动删除。", "确认移入");
+      if (groupID === trashArchiveGroupID && !moving) {
+        const confirmed = await confirmNearButton("#confirmArchiveTask", "移入垃圾箱？", "任务将在移入 7 天后自动删除，期间可以恢复或移出垃圾箱。", "确认移入");
         if (!confirmed || !archiveTaskDialog.open || activeRouteHash !== route) return;
       }
-      await api("/api/tasks/archive", {
-        method: moving ? "PATCH" : "POST",
-        body: JSON.stringify({ ...(batch ? { taskIds: batch } : { taskId: taskID }), groupId: groupID }),
-      });
+      const restoringFromTrash = moving && groupID !== trashArchiveGroupID &&
+        (batch ? batch.some((id) => state.tasks.find((item) => item.id === id)?.archiveGroupId === trashArchiveGroupID) : state.selected?.archiveGroupId === trashArchiveGroupID);
+      if (moving && restoringFromTrash) {
+        const ids = batch || [taskID];
+        for (const id of ids) {
+          if (state.tasks.find((item) => item.id === id)?.archiveGroupId !== trashArchiveGroupID) continue;
+          await api("/api/tasks/archive", { method: "DELETE", body: JSON.stringify({ taskId: id }) });
+          await api("/api/tasks/archive", { method: "POST", body: JSON.stringify({ taskId: id, groupId: groupID }) });
+        }
+      } else {
+        await api("/api/tasks/archive", {
+          method: moving ? "PATCH" : "POST",
+          body: JSON.stringify({ ...(batch ? { taskIds: batch } : { taskId: taskID }), groupId: groupID }),
+        });
+      }
       if (activeRouteHash !== route) return;
       archiveTaskDialog.close();
       if (batch) {
@@ -4769,7 +4903,10 @@ $("#archiveTaskForm").addEventListener("submit", (event) => {
         selectedArchives.clear();
         renderRows();
         await refreshTasks();
-      } else if (state.selected?.id === taskID) $("#backToTasks").click();
+      } else if (state.selected?.id === taskID) {
+        if (moving && restoringFromTrash) await openTask(taskID, "archives");
+        else $("#backToTasks").click();
+      }
     } catch (error) {
       $("#archiveTaskError").textContent = error.message;
     }
@@ -4782,9 +4919,9 @@ async function openArchiveTask(moving = false) {
   batchArchiveIDs = null;
   taskToArchive = task.id;
   movingArchivedTask = moving;
-  $("#archiveTaskTitle").textContent = moving ? "移动归档分组" : "归档任务";
-  $("#confirmArchiveTask").textContent = moving ? "确认移动" : "确认归档";
-  const groupID = task.archiveGroupId || defaultArchiveGroup.id;
+  $("#archiveTaskTitle").textContent = moving ? (task.archiveGroupId === trashArchiveGroupID ? "恢复垃圾箱任务" : "移动归档分组") : "归档任务";
+  $("#confirmArchiveTask").textContent = moving ? (task.archiveGroupId === trashArchiveGroupID ? "确认恢复" : "确认移动") : "确认归档";
+  const groupID = task.archiveGroupId === trashArchiveGroupID ? defaultArchiveGroup.id : task.archiveGroupId || defaultArchiveGroup.id;
   renderArchiveGroupOptions(groupID);
   $("#archiveTaskError").textContent = "";
   archiveTaskDialog.showModal();
@@ -4866,10 +5003,11 @@ $("#moveSelectedArchives").addEventListener("click", () => {
   batchArchiveIDs = [...selectedArchives];
   taskToArchive = null;
   movingArchivedTask = true;
-  $("#archiveTaskTitle").textContent = `移动 ${batchArchiveIDs.length} 个归档任务`;
-  $("#confirmArchiveTask").textContent = "确认移动";
+  const selectedIncludesTrash = batchArchiveIDs.some((id) => state.tasks.find((item) => item.id === id)?.archiveGroupId === trashArchiveGroupID);
+  $("#archiveTaskTitle").textContent = selectedIncludesTrash ? `移动或恢复 ${batchArchiveIDs.length} 个归档任务` : `移动 ${batchArchiveIDs.length} 个归档任务`;
+  $("#confirmArchiveTask").textContent = selectedIncludesTrash ? "确认操作" : "确认移动";
   $("#archiveTaskError").textContent = "";
-  renderArchiveGroupOptions(state.archiveGroupFilter);
+  renderArchiveGroupOptions(selectedIncludesTrash ? defaultArchiveGroup.id : state.archiveGroupFilter);
   archiveTaskDialog.showModal();
 });
 
@@ -5084,10 +5222,11 @@ $("#taskStatusFilter").addEventListener("change", (event) => {
   renderRows();
 });
 function searchTasks() {
-  state.taskPagesByFilter.delete(taskPageKey());
+  state.taskPagesByFilter.delete(`${taskPageKey()}:${$("#taskNameSearch").value.trim().toLowerCase()}`);
+  state.taskPage = 1;
   renderRows();
 }
-$("#taskNameSearch").addEventListener("input", searchTasks);
+  $("#taskNameSearch").addEventListener("input", searchTasks);
 $("#taskListFilters").addEventListener("submit", (event) => {
   event.preventDefault();
   searchTasks();
@@ -5143,7 +5282,7 @@ $("#createForm").addEventListener("submit", (event) => {
     state.pendingCreation = creation;
     $("#createDialog").close();
     stopConversationStream();
-    gitExplorer.setTask(null);
+    gitExplorer.setTask({ id: "pending", pending: true, repositoryPath: data.repositoryPath });
     state.selected = null;
     state.conversation = [{ role: "user", text: initialTaskMessage(data), imagePreviews: images, createdAt: creation.startedAt }];
     state.conversationError = "";
@@ -5151,7 +5290,7 @@ $("#createForm").addEventListener("submit", (event) => {
     showTaskWorkspace();
     renderPendingCreation(data, creation.startedAt);
     try {
-      const task = await api("/api/tasks", { method: "POST", body: JSON.stringify(data) });
+      const task = await api("/api/tasks?early=true", { method: "POST", body: JSON.stringify(data) });
       if (state.pendingCreation !== creation) {
         void refreshTasks();
         return;
