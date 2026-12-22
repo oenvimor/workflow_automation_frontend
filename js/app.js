@@ -1,6 +1,9 @@
+import { mountAssistant } from "./assistant.js";
+import { bindEffortSlider, effortLabel, effortSliderHTML, modelEfforts } from "./model-effort.js";
+import { taskUsagePanel } from "./task-usage.js";
 import { iterationView } from "./iterations.js";
 import { dashboardView } from "./dashboard.js";
-import { requirementTaskContent } from "./requirement-content.js";
+import { requirementEditor, requirementTaskContent } from "./requirement-content.js";
 import { requirementViews } from "./requirements.js";
 import { codeBlock, copyButton } from "./copy.js";
 import { createGitExplorer } from "./git.js";
@@ -23,6 +26,7 @@ const messageImageTypes = ["image/png", "image/jpeg", "image/gif", "image/webp"]
 const messageDocumentExtensions = [".docx", ".xlsx"];
 const trashArchiveGroupID = "trash";
 const defaultArchiveGroup = { id: "default", name: "默认分组" };
+const trashArchiveGroup = { id: trashArchiveGroupID, name: "垃圾箱" };
 const creationDirectory = "/Users/zhangcheng/Private/zysd";
 const recentCommandDuration = 650;
 const taskPageSizes = [10, 20, 50, 100];
@@ -94,6 +98,12 @@ const phaseLabels = {
   dev_review: "开发结果审核", code_review: "Code Review", risk_review: "风险审核",
   release: "自动发布", done: "完成",
 };
+
+const usagePanel = taskUsagePanel({ api, taskURL, selected: () => state.selected?.id, phaseLabels, escapeHTML });
+document.addEventListener("click", event => {
+  const button = event.target.closest("[data-usage-turn]");
+  if (button) usagePanel.open(button.dataset.usageTurn);
+});
 
 const scrollbarHideTimers = new WeakMap();
 document.addEventListener("wheel", (event) => {
@@ -168,11 +178,15 @@ function conversationText(message) {
 
   if (message.role === "codex") text = replyTextWithoutProgress(text, message.activities);
 
-  if (message.role === "user" && text.startsWith("You are working inside Codex Workflow Workbench.")) {
-    const contextMarker = "\nUser request or context:\n";
+  const chinesePrompt = text.startsWith("你正在 Codex 工作流工作台中处理任务。");
+  if (message.role === "user" && (chinesePrompt || text.startsWith("You are working inside Codex Workflow Workbench."))) {
+    const contextMarker = chinesePrompt ? "\n用户请求或上下文：\n" : "\nUser request or context:\n";
     const contextIndex = text.indexOf(contextMarker);
     if (contextIndex < 0) return "";
-    const phase = text.slice(0, contextIndex).match(/^Phase: ([a-z_]+)/m)?.[1];
+    const instructions = text.slice(0, contextIndex);
+    const phase = chinesePrompt
+      ? ({ "方案规划": "plan", "SQL 迁移": "sql_migration", "Apifox 文档更新": "release_apifox" }[instructions.match(/^工作流阶段：([^。]+)。/m)?.[1]])
+      : instructions.match(/^Phase: ([a-z_]+)/m)?.[1];
     if (phase === "sql_migration") return stageActionText.sql;
     text = text.slice(contextIndex + contextMarker.length).trim();
 
@@ -504,9 +518,9 @@ function conversationFooterHTML(message, text) {
   const tokens = Number.isSafeInteger(message.tokens) ? message.tokens.toLocaleString("zh-CN") : "暂无数据";
   const cached = Number.isSafeInteger(message.cachedInputTokens) ? message.cachedInputTokens.toLocaleString("zh-CN") : "暂无数据";
   const quota = Number.isInteger(message.quotaPercent)
-    ? (message.quotaPercent === 0 ? "&lt;1%" : `约 ${message.quotaPercent}%`) : "暂无数据";
+    ? (message.quotaPercent === 0 ? "未观察到整数百分点变化" : `约 ${message.quotaPercent}%`) : "暂无数据";
   const usage = message.role === "codex"
-    ? `<span class="conversation-token-usage" title="Token 总量包含命中缓存的输入。按本轮执行前后账户 5 小时额度的变化估算，并发任务可能影响结果">消耗 Token ${tokens} · 命中缓存 ${cached} · 预估额度消耗 ${quota}</span>` : "";
+    ? `<span class="conversation-token-usage" title="Token 总量包含命中缓存的输入。按本轮执行前后账户 5 小时额度的变化估算，并发任务可能影响结果">消耗 Token ${tokens} · 命中缓存 ${cached} · 账户 5 小时窗口变化（估算） ${quota}</span>${message.turnId ? `<button type="button" class="tu-link" data-usage-turn="${escapeHTML(message.turnId)}">本轮诊断</button>` : ""}` : "";
   return `<div class="conversation-meta"${text ? ` data-copy-text="${escapeHTML(text)}"` : ""}>${time}${text ? copyButton("复制消息文本", "copy-message") : ""}${usage}</div>`;
 }
 
@@ -515,22 +529,31 @@ function conversationBodyHTML(message, text, index) {
   const content = `<div class="conversation-text">${renderMarkdown(text)}</div>`;
   if (message.role !== "user" || !text.startsWith("需求：\n") ||
       (text.length <= 500 && text.split("\n").length <= 14)) return content;
-  return `<details class="conversation-long-requirement" data-requirement-message="${index}">
-    <summary><span class="requirement-message-preview">${escapeHTML(text.slice(0, 500))}</span><span class="requirement-message-more">显示更多</span></summary>
-    ${content}
-    <button type="button" class="requirement-message-less">收起</button>
-  </details>`;
+  return `<div class="conversation-long-requirement" data-requirement-message="${index}">
+    <div id="requirement-body-${index}" class="requirement-message-body">${content}</div>
+    <button type="button" class="requirement-message-toggle" aria-controls="requirement-body-${index}" aria-expanded="false">显示更多</button>
+  </div>`;
+}
+
+function setRequirementExpanded(entry, expanded) {
+  entry.classList.toggle("is-expanded", expanded);
+  const button = entry.querySelector(".requirement-message-toggle");
+  button.setAttribute("aria-expanded", String(expanded));
+  button.textContent = expanded ? "收起" : "显示更多";
 }
 
 document.addEventListener("click", (event) => {
-  const button = event.target.closest(".requirement-message-less");
+  const button = event.target.closest(".requirement-message-toggle");
   if (!button) return;
-  const details = button.closest(".conversation-long-requirement");
-  const list = details.closest(".conversation-list");
-  const offset = list ? details.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop : 0;
-  details.open = false;
-  if (list && offset < list.scrollTop) list.scrollTop = offset;
-  details.querySelector("summary").focus({ preventScroll: true });
+  const entry = button.closest(".conversation-long-requirement");
+  const body = entry.querySelector(".requirement-message-body");
+  const start = body.getBoundingClientRect().height;
+  body.getAnimations().forEach((animation) => animation.cancel());
+  setRequirementExpanded(entry, button.getAttribute("aria-expanded") !== "true");
+  const end = body.getBoundingClientRect().height;
+  if (start !== end && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    body.animate([{ maxHeight: `${start}px` }, { maxHeight: `${end}px` }], { duration: 260, easing: "ease-in-out" });
+  }
 });
 
 function conversationHTML(conversation = state.conversation, historical = false) {
@@ -547,6 +570,17 @@ function conversationHTML(conversation = state.conversation, historical = false)
       }
     }
     if (!conflictResolution || message.role !== "codex") messages.push({ message, text: conversationText(message) });
+  }
+  const task = state.selected;
+  const savedPlan = !historical && task?.approval && displayPhase(task.phase) === "plan"
+    ? task.result?.summary?.trim() : "";
+  if (savedPlan && !isCodexActive()) {
+    const latest = messages.at(-1);
+    if (latest?.message.role === "codex" && !latest.text) {
+      latest.text = savedPlan;
+    } else if (latest?.message.role !== "codex") {
+      messages.push({ message: { role: "codex", createdAt: task.approval.createdAt }, text: savedPlan });
+    }
   }
   const grouped = [];
   for (const item of messages) {
@@ -630,8 +664,7 @@ function reviewingSplitPlan(task) {
 
 function splitProgressHTML(task) {
   const split = task.result?.splitWorkflow;
-  if (!split || task.result?.pendingPlanRevision ||
-      (state.approvalSubmission?.taskID === task.id && state.approvalSubmission.action === "request_changes")) return "";
+  if (!split) return "";
   const items = split.items || [];
   const completed = items.filter((item) => item.review).length;
   const active = split.state === "executing" ? items[split.current] : null;
@@ -680,7 +713,6 @@ function planReviewHTML() {
   if (!task.approval && !recoverablePlanReply(task)) return "";
   const disabled = state.submittingApproval === task.id ? "disabled" : "";
   return `<section class="approval-card plan-review-card" aria-label="方案审核">
-    ${state.conversationError && task.result?.summary ? `<div class="conversation-text">${renderMarkdown(task.result.summary)}</div>` : ""}
     <h3>${reviewingSplitPlan(task) ? "确认拆分清单，还是需要修改？" : "确认此方案，还是需要修改？"}</h3>
     <textarea id="approvalComment" aria-label="方案修改意见" rows="2" placeholder="要求修改时，请填写修改意见" ${disabled}>${escapeHTML(state.approvalDraft)}</textarea>
     <div class="modal-actions"><button type="button" class="button" data-plan-approval="request_changes" ${disabled}>要求修改</button>
@@ -688,27 +720,45 @@ function planReviewHTML() {
   </section>`;
 }
 
+const userInputDrafts = new WeakMap();
+
 function userInputHTML() {
   const request = state.pendingUserInput;
   if (!request) return "";
   const questions = request.questions || [];
+  const index = userInputDrafts.get(request)?.index ?? 0;
+  const question = questions[index];
+  if (!question) return "";
+  const answer = userInputDrafts.get(request)?.answers[question.id]?.[0] ?? "";
+  const custom = answer.startsWith("user_note: ");
+  const customText = custom ? escapeHTML(answer.slice("user_note: ".length)) : "";
+  const hasNext = index < questions.length - 1;
+  const disabled = state.answeringUserInput ? "disabled" : "";
   const approval = request.kind === "approval";
-  return `<form id="userInputForm" class="user-input-card"><div class="user-input-title">${approval ? "Codex 请求确认" : "Codex 需要你补充信息"}</div>
-    ${questions.map((question, index) => `<fieldset class="user-input-question"><legend>${question.header ? `<span class="user-input-header">${escapeHTML(question.header)}</span>` : ""}${escapeHTML(question.question)}</legend>
-      ${(question.options || []).map((option) => `<label class="user-input-option"><input type="radio" name="answer-${index}" value="${escapeHTML(option.label)}" ${state.answeringUserInput ? "disabled" : ""}><span><strong>${escapeHTML(option.label)}</strong>${option.description ? `<small>${escapeHTML(option.description)}</small>` : ""}</span></label>`).join("")}
-      ${question.isOther ? `<label class="user-input-option"><input type="radio" name="answer-${index}" value="__other__" ${state.answeringUserInput ? "disabled" : ""}><span><strong>${approval ? "提交表单" : "其他"}</strong><small>${approval ? "填写 JSON 对象" : "填写自己的答案"}</small></span></label><textarea data-other-answer="${index}" rows="2" placeholder="${approval ? "输入 JSON 对象" : "输入其他答案"}" hidden ${state.answeringUserInput ? "disabled" : ""}></textarea>` : ""}
-      ${(question.options || []).length === 0 && !question.isOther ? `<textarea data-free-answer="${index}" rows="2" placeholder="填写答案" ${state.answeringUserInput ? "disabled" : ""}></textarea>` : ""}
-    </fieldset>`).join("")}
-    <div class="user-input-actions"><span class="user-input-error" role="alert"></span><button type="submit" class="button primary" ${state.answeringUserInput ? "disabled" : ""}>${state.answeringUserInput ? "正在提交…" : "提交选择"}</button></div></form>`;
+  return `<form id="userInputForm" class="user-input-card">
+    ${approval ? '<div class="user-input-title">Codex 请求确认</div>' : ""}
+    ${questions.length > 1 ? `<div class="user-input-navigation" aria-label="题目导航">
+      <button type="button" class="button" data-previous-question aria-label="上一题" title="上一题" ${index === 0 || disabled ? "disabled" : ""}>‹</button>
+      <span aria-live="polite">第 ${index + 1} 题，共 ${questions.length} 题</span>
+      <button type="button" class="button" data-next-question aria-label="下一题" title="下一题" ${!hasNext || disabled ? "disabled" : ""}>›</button>
+    </div>` : ""}
+    ${`<fieldset class="user-input-question"><legend>${question.header ? `<span class="user-input-header">${escapeHTML(question.header)}</span>` : ""}${escapeHTML(question.question)}</legend>
+      ${(question.options || []).map((option) => `<label class="user-input-option"><input type="radio" name="answer-${index}" value="${escapeHTML(option.label)}" ${answer === option.label ? "checked" : ""} ${state.answeringUserInput ? "disabled" : ""}><span><strong>${escapeHTML(option.label)}</strong>${option.description ? `<small>${escapeHTML(option.description)}</small>` : ""}</span></label>`).join("")}
+      ${question.isOther ? `<label class="user-input-option"><input type="radio" name="answer-${index}" value="__other__" ${custom ? "checked" : ""} ${state.answeringUserInput ? "disabled" : ""}><span><strong>${approval ? "提交表单" : "其他"}</strong><small>${approval ? "填写 JSON 对象" : "填写自己的答案"}</small></span></label><textarea data-other-answer="${index}" rows="2" placeholder="${approval ? "输入 JSON 对象" : "输入其他答案"}" ${custom ? "" : "hidden"} ${disabled}>${customText}</textarea>` : ""}
+      ${(question.options || []).length === 0 && !question.isOther ? `<textarea data-free-answer="${index}" rows="2" placeholder="填写答案" ${disabled}>${customText}</textarea>` : ""}
+    </fieldset>`}
+    <div class="user-input-actions"><span class="user-input-error" role="alert"></span>
+      <button type="submit" class="button primary" ${disabled}>${state.answeringUserInput ? "正在提交…" : "提交选择"}</button>
+    </div></form>`;
 }
 
-function renderConversation(forceBottom = false, restoredTop = null) {
+function renderConversation(forceBottom = false, restoredTop = null, restoredRequirements = null) {
   updateSendButton();
   const riskConfirm = $('.task-results [data-approval="confirm"]');
   if (riskConfirm) riskConfirm.disabled = state.sendingMessage || state.codexRestarting || isCodexActive();
   const mode = $("#codexWorkMode");
   if (mode) mode.disabled = isCodexActive() || state.sendingMessage || state.codexRestarting || Boolean(state.pendingUserInput);
-  const list = document.querySelector(".conversation-list");
+  const list = $("#conversationBody");
   if (!list) return;
   const center = list.closest(".workspace-center");
   const centerAtBottom = center && center.scrollHeight > center.clientHeight &&
@@ -724,7 +774,7 @@ function renderConversation(forceBottom = false, restoredTop = null) {
   }
   const previousTop = list.scrollTop;
   const atBottom = list.scrollHeight - list.clientHeight - previousTop < 16;
-  const expandedRequirements = new Set([...list.querySelectorAll(".conversation-long-requirement[open]")]
+  const expandedRequirements = restoredRequirements || new Set([...list.querySelectorAll(".conversation-long-requirement.is-expanded")]
     .map((entry) => entry.dataset.requirementMessage));
   const occupied = state.selected?.sessionOccupied;
   const environment = { stable: "稳定版", iteration: "迭代版" }[state.selected?.sessionEnvironment] || "其他版本环境";
@@ -740,7 +790,7 @@ function renderConversation(forceBottom = false, restoredTop = null) {
     } else if (state.sendingMessage) list.insertAdjacentHTML("beforeend", thinkingHTML("正在连接 Codex"));
   }
   for (const entry of list.querySelectorAll(".conversation-long-requirement")) {
-    entry.open = expandedRequirements.has(entry.dataset.requirementMessage);
+    setRequirementExpanded(entry, expandedRequirements.has(entry.dataset.requirementMessage));
   }
   list.insertAdjacentHTML("beforeend", planReviewHTML());
   const approvalComment = list.querySelector("#approvalComment");
@@ -754,6 +804,12 @@ function renderConversation(forceBottom = false, restoredTop = null) {
   const userInputForm = list.querySelector("#userInputForm");
   const userInputButton = userInputForm?.querySelector('button[type="submit"]');
   trackRequestButton(userInputButton, `${state.selected.id}:user-input`);
+  userInputForm?.querySelector("[data-previous-question]")?.addEventListener("click", () => {
+    void submitUserInput(userInputForm, true);
+  });
+  userInputForm?.querySelector("[data-next-question]")?.addEventListener("click", () => {
+    userInputForm.requestSubmit();
+  });
   userInputForm?.addEventListener("submit", (event) => {
     event.preventDefault();
     const form = event.currentTarget;
@@ -790,11 +846,21 @@ function stopConversationStream() {
 }
 
 function startConversationStream(taskID) {
+  usagePanel.close();
   stopConversationStream();
   const stream = new EventSource(taskURL("conversation/events", taskID));
   state.conversationStream = stream;
   let pendingRender = 0;
   let recentCommandTimer;
+  let hasOpened = false;
+  stream.onopen = () => {
+    if (hasOpened && state.selected?.id === taskID && state.conversationStream === stream) {
+      void loadTaskConversation(taskID);
+      void refreshSelectedTask(taskID, { background: true });
+    }
+    usagePanel.invalidate(taskID);
+    hasOpened = true;
+  };
   stream.addEventListener("conversation", (event) => {
     if (state.selected?.id !== taskID || state.conversationStream !== stream) return;
     let update;
@@ -804,6 +870,7 @@ function startConversationStream(taskID) {
       return;
     }
     if (!update) return;
+    if (update.type === "usage_changed") return usagePanel.invalidate(taskID);
     if (state.selected?.sessionOccupied) void refreshSelectedTask(taskID, { background: true });
     if (update.type === "release_updated" || update.type === "task_updated") {
       void refreshSelectedTask(taskID, { background: true });
@@ -1175,7 +1242,7 @@ function textAfterSteering(text, message) {
   return prior && clean.startsWith(prior) ? clean.slice(prior.length).trimStart() : clean;
 }
 
-function appendUserMessage(text, imagePreviews = [], documents = []) {
+function appendUserMessage(text, imagePreviews = [], documents = [], keepWorkspaceCard = false) {
   const message = {
     role: "user",
     createdAt: new Date().toISOString(),
@@ -1184,7 +1251,7 @@ function appendUserMessage(text, imagePreviews = [], documents = []) {
     documents,
   };
   state.conversation.push(message);
-  renderConversation(!$('#workspace[data-phase="release"] .conversation-panel.is-collapsed'));
+  renderConversation(!keepWorkspaceCard && !$('#workspace[data-phase="release"] .conversation-panel.is-collapsed'));
   return message;
 }
 
@@ -1692,7 +1759,7 @@ function trashRetentionRemaining(archivedAt) {
 
 function openTask(id, section = state.filter === "archived" ? "archives" : "tasks") {
   const query = section === "archives"
-    ? (state.archiveGroupFilter === "all" ? "?group=all" : state.archiveGroupFilter === trashArchiveGroupID ? "?group=trash" : "")
+    ? (state.archiveGroupFilter === "all" ? "?group=all" : state.archiveGroupFilter === trashArchiveGroupID ? archiveTrashQuery() : "")
     : "?status=" + encodeURIComponent(activeTaskFilter);
   return navigate("#/" + section + "/" + encodeURIComponent(id) + query);
 }
@@ -1752,8 +1819,16 @@ async function loadTaskConversation(id, { manual = false } = {}) {
     const conversation = await readTaskConversation(id);
     if (state.selected?.id !== id) return;
     const initial = initialConversation(state.selected, state.conversation[0])[0];
-    if (initial && !conversation.some((message) => message.role === "user" && conversationText(message) === initial.text)) {
-      conversation.unshift(initial);
+    if (initial) {
+      const firstUser = conversation.find((message) => message.role === "user");
+      const firstText = firstUser ? conversationText(firstUser) : "";
+      if (firstText.startsWith(initial.text + "\n\n这是新任务的首次方案回合。") ||
+        (firstText.startsWith("当前是总需求拆分，保持只读。") && firstText.includes("\n\n" + initial.text))) {
+        firstUser.text = initial.text;
+      }
+      if (!conversation.some((message) => message.role === "user" && conversationText(message) === initial.text)) {
+        conversation.unshift(initial);
+      }
     }
     const active = state.activeStreamMessage;
     if (active?.streaming && active.priorTurnText !== undefined) return;
@@ -1800,17 +1875,8 @@ async function loadCodexModels() {
   }
 }
 
-const reasoningEffortLabels = {
-  none: "关闭", minimal: "最低", low: "轻度", medium: "中",
-  high: "高", xhigh: "极高", max: "Max", ultra: "Ultra",
-};
-
 function selectedCodexModel() {
   return state.codexModels.find((model) => (model.model || model.id) === state.selectedModel);
-}
-
-function modelEfforts(model) {
-  return (model?.supportedReasoningEfforts || []).map((option) => option.reasoningEffort).filter(Boolean);
 }
 
 function selectedReasoningEffort(model, efforts = modelEfforts(model)) {
@@ -1833,30 +1899,21 @@ function turnPreferences() {
   };
 }
 
-function effortPosition(index, count) {
-  return `${count > 1 ? (index / (count - 1)) * 100 : 50}%`;
-}
-
 function modelPickerHTML(model, disabled) {
   const efforts = modelEfforts(model);
   const effort = selectedReasoningEffort(model, efforts);
-  const effortIndex = efforts.indexOf(effort);
-  const effortLabel = escapeHTML(reasoningEffortLabels[effort] || effort);
+  const label = escapeHTML(effortLabel(effort));
   const modelLabel = state.codexModelsLoading ? "模型正在加载…" : (model?.displayName || model?.name || model?.model || model?.id || "Codex 默认模型");
   if (disabled) state.modelMenuOpen = false;
   const menu = disabled ? "" : `<div class="model-picker-menu" id="modelPickerMenu" ${state.modelMenuOpen ? "" : "hidden"}>
-    ${effort ? `<div class="model-effort">
-      <div class="model-effort-heading"><label for="modelReasoningEffort">推理强度</label><strong id="modelEffortValue">${effortLabel}</strong></div>
-      <input type="range" id="modelReasoningEffort" min="0" max="${efforts.length - 1}" step="any" value="${effortIndex}" aria-valuetext="${effortLabel}" style="--effort-progress: ${effortPosition(effortIndex, efforts.length)}" ${efforts.length === 1 ? "disabled" : ""}>
-      <div class="model-effort-scale" aria-label="推理强度档位">${efforts.map((value, index) => `<button type="button" class="model-effort-stop ${index === effortIndex ? "active" : ""}" data-effort-stop="${index}" style="--effort-stop: ${effortPosition(index, efforts.length)}" aria-label="${escapeHTML(reasoningEffortLabels[value] || value)}" aria-pressed="${index === effortIndex}"><span>${escapeHTML(reasoningEffortLabels[value] || value)}</span></button>`).join("")}</div>
-    </div>` : ""}
+    ${effortSliderHTML(efforts, effort, "modelReasoningEffort", escapeHTML)}
     <div class="model-picker-list" role="group" aria-label="可用模型">${state.codexModels.map((entry) => {
       const id = entry.model || entry.id;
       const label = entry.displayName || entry.name || id;
       return `<button type="button" class="model-picker-item" data-model="${escapeHTML(id)}" aria-pressed="${id === state.selectedModel}">${escapeHTML(label)}${entry.isDefault ? " · 默认" : ""}</button>`;
     }).join("")}</div>
   </div>`;
-  return `<div class="model-picker"><button type="button" class="model-picker-button" id="toggleModelMenu" title="选择模型和推理强度" aria-expanded="${Boolean(state.modelMenuOpen)}" ${disabled ? "disabled" : 'aria-controls="modelPickerMenu"'}><span class="model-picker-icon" aria-hidden="true">✦</span><span>${escapeHTML(modelLabel)}</span>${effort ? `<span class="model-picker-effort" id="selectedModelEffort">${effortLabel}</span>` : ""}</button>${menu}</div>`;
+  return `<div class="model-picker"><button type="button" class="model-picker-button" id="toggleModelMenu" title="选择模型和推理强度" aria-expanded="${Boolean(state.modelMenuOpen)}" ${disabled ? "disabled" : 'aria-controls="modelPickerMenu"'}><span class="model-picker-icon" aria-hidden="true">✦</span><span>${escapeHTML(modelLabel)}</span>${effort ? `<span class="model-picker-effort" id="selectedModelEffort">${label}</span>` : ""}</button>${menu}</div>`;
 }
 
 function positionModelMenu() {
@@ -1876,124 +1933,11 @@ function setModelMenuOpen(open) {
   if (open) positionModelMenu();
 }
 
-function confirmUltra() {
-  const dialog = $("#ultraWarning");
-  dialog.returnValue = "";
-  return new Promise((resolve) => {
-    dialog.addEventListener("close", () => resolve(dialog.returnValue === "enable"), { once: true });
-    dialog.showModal();
-  });
-}
-
-function bindModelEffortSlider(model) {
-  const slider = $("#modelReasoningEffort");
-  if (!slider || slider.disabled) return;
-  const efforts = modelEfforts(model);
-  const valueLabel = $("#modelEffortValue");
-  const buttonLabel = $("#selectedModelEffort");
-  const stops = document.querySelectorAll(".model-effort-stop");
-  const preferenceKey = `workflow.reasoningEffort.${model.model || model.id}`;
-  let snapFrame = 0;
-
-  const cancelSnap = () => {
-    cancelAnimationFrame(snapFrame);
-    snapFrame = 0;
-  };
-  const paintTrack = () => slider.style.setProperty("--effort-progress", effortPosition(slider.valueAsNumber, efforts.length));
-  const paintStop = (index) => {
-    const effort = efforts[index];
-    const label = reasoningEffortLabels[effort] || effort;
-    slider.setAttribute("aria-valuetext", label);
-    valueLabel.textContent = label;
-    stops.forEach((stop, stopIndex) => {
-      stop.classList.toggle("active", stopIndex === index);
-      stop.setAttribute("aria-pressed", String(stopIndex === index));
-    });
-    return label;
-  };
-  const setPosition = (position) => {
-    slider.valueAsNumber = position;
-    paintTrack();
-  };
-  const selectStop = (index) => {
-    localStorage.setItem(preferenceKey, efforts[index]);
-    buttonLabel.textContent = paintStop(index);
-  };
-
-  const snapTo = (index, animate) => {
-    cancelSnap();
-    const position = slider.valueAsNumber;
-    if (!animate || position === index || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      setPosition(index);
-      return;
-    }
-    const start = performance.now();
-    const settle = (now) => {
-      snapFrame = 0;
-      if (!slider.isConnected) return;
-      const elapsed = Math.min(1, (now - start) / 140);
-      const progress = 1 - (1 - elapsed) ** 3;
-      setPosition(position + (index - position) * progress);
-      if (elapsed < 1) snapFrame = requestAnimationFrame(settle);
-    };
-    snapFrame = requestAnimationFrame(settle);
-  };
-  const chooseStop = async (index, animate) => {
-    const previous = efforts.indexOf(selectedReasoningEffort(model, efforts));
-    snapTo(index, animate);
-    if (efforts[index] === "ultra" && index !== previous) {
-      const taskID = state.selected?.id;
-      slider.disabled = true;
-      paintStop(index);
-      const confirmed = await confirmUltra();
-      if (!slider.isConnected) {
-        if (confirmed && state.selected?.id === taskID && selectedCodexModel() === model) {
-          localStorage.setItem(preferenceKey, "ultra");
-          renderWorkspace();
-        }
-        return;
-      }
-      slider.disabled = false;
-      if (!$("#modelPickerMenu").hidden) slider.focus({ preventScroll: true });
-      if (!confirmed) {
-        paintStop(previous);
-        snapTo(previous, true);
-        return;
-      }
-    }
-    selectStop(index);
-  };
-
-  slider.addEventListener("pointerdown", cancelSnap);
-  slider.addEventListener("input", () => {
-    cancelSnap();
-    paintTrack();
-    paintStop(Math.round(slider.valueAsNumber));
-  });
-  slider.addEventListener("change", () => {
-    void chooseStop(Math.round(slider.valueAsNumber), true);
-  });
-  stops.forEach((stop) => stop.addEventListener("click", () => {
-    void chooseStop(Number(stop.dataset.effortStop), true);
-  }));
-  slider.addEventListener("keydown", (event) => {
-    const current = Math.round(slider.valueAsNumber);
-    const last = efforts.length - 1;
-    const targets = {
-      ArrowLeft: current - 1, ArrowDown: current - 1, ArrowRight: current + 1, ArrowUp: current + 1,
-      PageDown: current - 2, PageUp: current + 2, Home: 0, End: last,
-    };
-    if (!Object.hasOwn(targets, event.key)) return;
-    event.preventDefault();
-    void chooseStop(Math.max(0, Math.min(last, targets[event.key])), false);
-  });
-}
-
 document.addEventListener("pointerdown", (event) => {
-  if (state.modelMenuOpen && !event.target.closest(".model-picker, .speed-confirm, #ultraWarning")) setModelMenuOpen(false);
+  if (state.modelMenuOpen && !event.target.closest(".model-picker, .speed-confirm")) setModelMenuOpen(false);
 });
 document.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape" || !state.modelMenuOpen || $("#ultraWarning").open || $(".speed-confirm:popover-open")) return;
+  if (event.key !== "Escape" || !state.modelMenuOpen || $(".speed-confirm:popover-open")) return;
   setModelMenuOpen(false);
   $("#toggleModelMenu")?.focus();
 });
@@ -2013,7 +1957,8 @@ function initialConversation(task, existingMessage) {
 }
 
 let routeTaskRequest;
-let originatingRequirementID = "";
+let originatingRequirement = null;
+const createRequirementEditor = requirementEditor($("#createForm"), renderMarkdown, readAttachments);
 let activeRouteHash;
 let activeTaskFilter = state.filter;
 const dashboard = dashboardView({ api, refreshStatus });
@@ -2054,6 +1999,7 @@ function showTaskWorkspace(archiveNavigation = false) {
 }
 
 function leaveTaskWorkspace() {
+  usagePanel.close();
   state.pendingCreation = null;
   state.historyPhase = null;
   stopConversationStream();
@@ -2079,6 +2025,7 @@ function navigate(hash, { replace = false } = {}) {
 }
 
 function renderRoute() {
+  const initialRoute = activeRouteHash === undefined;
   if (!location.hash) history.replaceState(null, "", "#/dashboard");
   activeRouteHash = location.hash;
   routeTaskRequest?.abort();
@@ -2134,7 +2081,13 @@ function renderRoute() {
     return settleInitialRoute(Promise.all([requirements.show(id, params.get("status"), iterationId, true), iterations.load(iterationId)]));
   }
   const showingArchives = section === "archives";
+  if (showingArchives && initialRoute && params.get("group") === trashArchiveGroupID) {
+    return navigate(archiveListHash(params.get("returnGroup")), { replace: true });
+  }
   if (showingArchives && ["all", trashArchiveGroupID].includes(params.get("group"))) {
+    if (params.get("group") === trashArchiveGroupID) {
+      archiveReturnGroup = params.get("returnGroup") === "all" ? "all" : localStorage.getItem("workflow.archiveRootGroup") || defaultArchiveGroup.id;
+    }
     state.archiveGroupFilter = params.get("group");
     archiveSelectionInitialized = true;
   }
@@ -2174,19 +2127,17 @@ function renderRoute() {
 function openCreateTask(item) {
   const dialog = $("#createDialog");
   const form = $("#createForm");
-  if (item || originatingRequirementID) {
+  if (item || originatingRequirement) {
     form.reset();
     createAttachments.length = 0;
     renderCreateAttachments();
   }
-  originatingRequirementID = item?.id || "";
+  originatingRequirement = item || null;
   $("#formError").classList.add("hidden");
-  if (item) {
-    const content = requirementTaskContent(item);
-    form.elements.requirement.value = content.text;
-    createAttachments.push(...content.images);
-    renderCreateAttachments();
-  }
+  createRequirementEditor.reset(item);
+  $("#createRequirementPreview").hidden = !item;
+  $("#createRequirementInput").hidden = Boolean(item);
+  form.elements.requirement.disabled = Boolean(item);
   dialog.showModal();
 }
 
@@ -3625,6 +3576,12 @@ function renderWorkspace({ entering = false } = {}) {
   const previousCenter = $(".workspace-center");
   const migrationDialogWasOpen = !entering && previousCenter?.dataset.taskId === task.id && $("#sqlMigrationDialog")?.matches(":popover-open");
   const sameWorkspace = !entering && previousCenter?.dataset.taskId === task.id;
+  const restoredRequirements = sameWorkspace
+    ? new Set([...previousCenter.querySelectorAll(".conversation-long-requirement.is-expanded")].map((entry) => entry.dataset.requirementMessage))
+    : null;
+  const openSplitItems = sameWorkspace
+    ? [...previousCenter.querySelectorAll(".split-item")].map((item) => item.open)
+    : [];
   const previousReleasePanel = sameWorkspace ? previousCenter.querySelector(".release-panel") : null;
   const releaseDetailsOpen = new Set(Array.from(previousReleasePanel?.querySelectorAll("[data-release-details][open]:not([data-release-auto-open])") || [],
     (details) => details.dataset.releaseDetails));
@@ -3661,11 +3618,12 @@ function renderWorkspace({ entering = false } = {}) {
     : task.phase === "development" ? "Codex 执行中，可发送补充要求或引导…"
     : "继续向 Codex 提交任务指令…";
   const accessControl = '<span class="composer-option" title="仅在收到明确写入指令或接口验收要求时执行写操作">完全访问</span>';
-  const canConfigureCodex = !task.sessionOccupied && (((!isArchived(task) && isCodexActive()) || releaseChatAvailable || (!isArchived(task) && !task.result?.sqlMigrationInProgress &&
+  const canConfigureCodex = !task.sessionOccupied && (((!isArchived(task) && isCodexActive()) || releaseChatAvailable ||
+    (!isArchived(task) && inPlan && Boolean(task.approval) && selectedCodexMode === "plan") || (!isArchived(task) && !task.result?.sqlMigrationInProgress &&
     task.status !== "ready" && ["plan", "development", "dev_review", "risk_review"].includes(displayPhase(task.phase)) &&
     !["persistence_error", "release_failed"].includes(task.status) &&
     (task.status !== "needs_review" || task.phase === "development"))));
-  const gated = !canConfigureCodex || (!isCodexActive() && inPlan && Boolean(task.approval) && selectedCodexMode === "plan" && !deferredPlanApproval(task));
+  const gated = !canConfigureCodex;
   const model = selectedCodexModel();
   const fastTier = fastServiceTier(model);
   const fastActive = Boolean(fastTier) && state.speedMode === "priority";
@@ -3762,7 +3720,7 @@ function renderWorkspace({ entering = false } = {}) {
     ${phaseRetry ? `<button type="button" class="button primary" id="retryPhase" ${phaseBusy ? "disabled" : ""}>重试当前阶段</button>` : ""}
     ${!split || split.state === "releasing" ? `<button type="button" class="button" id="skipPhase" ${phaseBusy ? 'disabled title="请先结束当前执行"' : ""}>跳过当前阶段</button>` : ""}` : "";
 
-  $("#workspace").innerHTML = `<div class="workspace-head"><div class="workspace-heading"><h2>${escapeHTML(task.title)}</h2><p>${escapeHTML(task.repositoryPath)}</p></div><div class="workspace-actions">${phaseActions}<button type="button" class="button" id="releaseSessionLock" title="关闭当前任务的 Codex 会话并释放写入锁" ${task.sessionOccupied || !task.codexThreadId || task.codexActive || isCodexActive() || isStartingDevelopment() ? "disabled" : ""}>释放会话写入锁</button><button type="button" class="button refresh-workspace-button" id="refreshWorkspace" aria-label="刷新" title="刷新"><span class="refresh-icon" aria-hidden="true">↻</span></button><button type="button" class="button" id="toggleWorkspaceDetails" aria-expanded="false" aria-controls="workspaceDetails">运行事件</button>${isArchived(task) ? `<button type="button" class="button" id="moveArchivedTask">${inArchiveTrash ? "移出垃圾箱" : "移动分组"}</button>` : ""}<button class="button ${isArchived(task) ? "" : "archive-button"}" id="toggleArchive">${isArchived(task) ? "恢复任务" : "归档任务"}</button></div></div><div class="phasebar">${phaseSteps}</div>${archivedNotice}
+  $("#workspace").innerHTML = `<div class="workspace-head"><div class="workspace-heading"><h2>${escapeHTML(task.title)}</h2><p>${escapeHTML(task.repositoryPath)}</p></div><div class="workspace-actions">${phaseActions}<button type="button" class="button" id="releaseSessionLock" title="关闭当前任务的 Codex 会话并释放写入锁" ${task.sessionOccupied || !task.codexThreadId || task.codexActive || isCodexActive() || isStartingDevelopment() ? "disabled" : ""}>释放会话写入锁</button><button type="button" class="button refresh-workspace-button" id="refreshWorkspace" aria-label="刷新" title="刷新"><span class="refresh-icon" aria-hidden="true">↻</span></button><button type="button" class="button" data-usage-turn="">用量诊断</button><button type="button" class="button" id="toggleWorkspaceDetails" aria-expanded="false" aria-controls="workspaceDetails">运行事件</button>${isArchived(task) ? `<button type="button" class="button" id="moveArchivedTask">${inArchiveTrash ? "移出垃圾箱" : "移动分组"}</button>` : ""}<button class="button ${isArchived(task) ? "" : "archive-button"}" id="toggleArchive">${isArchived(task) ? "恢复任务" : "归档任务"}</button></div></div><div class="phasebar">${phaseSteps}</div>${archivedNotice}
     <div class="workspace-grid"><div><div id="approvalSlot">${blocker}</div>${completed ? completedResultCardsHTML(task, releaseDetailsOpen) : resultVisible ? result : ""}
       ${globalAnalysis}
       ${splitCard}
@@ -3884,7 +3842,10 @@ function renderWorkspace({ entering = false } = {}) {
   });
   $("#sendMessage").dataset.gated = String(gated);
   $("#messageInput").dataset.phaseGated = String(gated);
-  renderConversation(!sameCardGroup && activeCardKey === "conversation", sameCardGroup ? conversationTop : null);
+  center.querySelectorAll(".split-item").forEach((item, index) => {
+    item.open = Boolean(openSplitItems[index]);
+  });
+  renderConversation(!sameCardGroup && activeCardKey === "conversation", sameCardGroup ? conversationTop : null, restoredRequirements);
   $("#toggleSpeed")?.addEventListener("click", async () => {
     const taskID = state.selected?.id;
     const nextMode = state.speedMode === "priority" ? "default" : "priority";
@@ -3926,7 +3887,11 @@ function renderWorkspace({ entering = false } = {}) {
       (slider && !slider.disabled ? slider : $("#toggleModelMenu"))?.focus();
     });
   });
-  bindModelEffortSlider(model);
+  const effortControl = $("#modelPickerMenu .model-effort");
+  bindEffortSlider(effortControl, modelEfforts(model), (effort) => {
+    localStorage.setItem(`workflow.reasoningEffort.${model.model || model.id}`, effort);
+    $("#selectedModelEffort").textContent = effortLabel(effort);
+  });
   positionModelMenu();
   $("#messageInput")?.addEventListener("input", (event) => { state.draft = event.target.value; event.target.setCustomValidity(""); updateSendButton(); });
   $("#messageInput")?.addEventListener("keydown", (event) => {
@@ -4077,7 +4042,8 @@ async function sendMessage({ revision = false } = {}) {
   const task = state.selected;
   const taskID = task.id;
   const mode = revision ? "default" : selectedWorkMode(task);
-  const approvalID = !isCodexActive() && mode === "plan" && displayPhase(task.phase) === "plan" ? deferredPlanApproval(task) : "";
+  const planApproval = !isCodexActive() && mode === "plan" && displayPhase(task.phase) === "plan" ? task.approval?.id : "";
+  const approvalID = planApproval || (!isCodexActive() && mode === "plan" && displayPhase(task.phase) === "plan" ? deferredPlanApproval(task) : "");
   if (approvalID && attachments.length) {
     alert("方案审批意见仅支持文字。请切换到默认问答模式发送附件。");
     return;
@@ -4103,8 +4069,8 @@ async function sendMessage({ revision = false } = {}) {
   }
   const images = attachments.filter((attachment) => !attachment.document);
   const documents = attachments.filter((attachment) => attachment.document);
-  const optimisticMessage = appendUserMessage(message, images, documents.map(({ name }) => name.trim()));
-  if (!pendingSteering) stageUserMessage(taskID, optimisticMessage);
+  const optimisticMessage = appendUserMessage(message, images, documents.map(({ name }) => name.trim()), Boolean(planApproval));
+  if (!pendingSteering || planApproval) stageUserMessage(taskID, optimisticMessage);
   if (releaseChat) {
     renderConversation(true);
   }
@@ -4128,7 +4094,13 @@ async function sendMessage({ revision = false } = {}) {
   input.value = "";
   updateSendButton();
   try {
-    if (approvalID) {
+    if (planApproval) {
+      await api("/api/tasks/approvals", {
+        method: "POST",
+        body: JSON.stringify({ taskId: taskID, action: "request_changes", comment: message, approvalId: planApproval, ...turnPreferences() }),
+      });
+      if (state.selected?.id === taskID) state.approvalDraft = "";
+    } else if (approvalID) {
       await api("/api/tasks/approvals", {
         method: "POST",
         body: JSON.stringify({ taskId: taskID, action: "request_changes", comment: message, approvalId: approvalID, ...turnPreferences() }),
@@ -4197,26 +4169,30 @@ async function sendMessage({ revision = false } = {}) {
   }
 }
 
-async function submitUserInput(form) {
+async function submitUserInput(form, previous = false) {
   const request = state.pendingUserInput;
   const taskID = state.selected?.id;
   if (!request || !taskID || state.answeringUserInput) return;
-  const answers = {};
-  for (const [index, question] of (request.questions || []).entries()) {
-    const selected = form.querySelector(`input[name="answer-${index}"]:checked`)?.value;
-    if ((question.options || []).length === 0 && !question.isOther) {
-      const text = form.querySelector(`[data-free-answer="${index}"]`)?.value.trim() || "";
-      if (!text) return showUserInputError(form, `请回答：${question.question}`);
-      answers[question.id] = [`user_note: ${text}`];
-    } else if (selected === "__other__") {
-      const text = form.querySelector(`[data-other-answer="${index}"]`)?.value.trim() || "";
-      if (!text) return showUserInputError(form, "请填写自定义答案");
-      answers[question.id] = [`user_note: ${text}`];
-    } else if (selected) {
-      answers[question.id] = [selected];
-    } else {
-      return showUserInputError(form, `请选择：${question.question}`);
-    }
+  const { index, answers } = userInputDrafts.get(request) ?? { index: 0, answers: Object.create(null) };
+  const question = request.questions?.[index];
+  if (!question) return;
+  const selected = form.querySelector(`input[name="answer-${index}"]:checked`)?.value;
+  const freeAnswer = (question.options || []).length === 0 && !question.isOther;
+  const custom = freeAnswer || selected === "__other__";
+  const field = freeAnswer ? "data-free-answer" : "data-other-answer";
+  const text = custom ? form.querySelector(`[${field}="${index}"]`)?.value.trim() : "";
+  if (custom && text) answers[question.id] = [`user_note: ${text}`];
+  else if (!custom && selected) answers[question.id] = [selected];
+  else if (!previous) return showUserInputError(form, custom ? "请填写答案" : `请选择：${question.question}`);
+  if (previous) {
+    userInputDrafts.set(request, { index: index - 1, answers });
+    renderConversation(true);
+    return;
+  }
+  if (index + 1 < request.questions.length) {
+    userInputDrafts.set(request, { index: index + 1, answers });
+    renderConversation(true);
+    return;
   }
   state.answeringUserInput = true;
   form.querySelectorAll("input, textarea, button").forEach((element) => { element.disabled = true; });
@@ -4271,9 +4247,9 @@ function visibleApprovalMessage(task, action, comment, step) {
   }
 }
 
-function appendApprovalMessage(task, text) {
+function appendApprovalMessage(task, text, keepWorkspaceCard) {
   if (!text) return null;
-  const message = appendUserMessage(text);
+  const message = appendUserMessage(text, [], [], keepWorkspaceCard);
   stageUserMessage(task.id, message);
   return message;
 }
@@ -4314,7 +4290,7 @@ async function sendApproval(action, conflictComment, releaseStepId, expectedPhas
   const approvalID = task.approval?.id;
   state.submittingApproval = taskID;
   if (action === "approve" && !reviewingSplitPlan(task)) state.startingDevelopmentTaskID = taskID;
-  const message = appendApprovalMessage(task, visibleApprovalMessage(task, action, comment, releaseStepId));
+  const message = appendApprovalMessage(task, visibleApprovalMessage(task, action, comment, releaseStepId), action === "request_changes");
   if (planDecision) {
     state.approvalSubmission = {
       taskID, action, phase: task.phase,
@@ -4480,12 +4456,15 @@ function setupArchiveGroupPicker(host, label, onSelect, allowAll = false) {
     if (!menu.matches(":popover-open")) return;
     renderedGroups = state.archiveGroups;
     const allOption = allowAll ? option({ id: "all", name: "全部分组" }) : "";
-    menu.innerHTML = allOption + archiveSiblings().filter((group) => group.id !== trashArchiveGroupID).map((group) => {
-      const children = archiveSiblings(group.id).filter((child) => child.id !== trashArchiveGroupID);
+    const menuGroups = archiveSiblings().filter((group) => allowAll || group.id !== trashArchiveGroupID);
+    const renderedOptions = menuGroups.map((group) => {
+      const children = group.id === trashArchiveGroupID ? [] : archiveSiblings(group.id).filter((child) => allowAll || child.id !== trashArchiveGroupID);
       const open = expanded.has(group.id);
       return `<div class="archive-picker-root">${option(group)}${children.length ? `<button type="button" class="archive-disclosure" data-expand-picker-group="${escapeHTML(group.id)}" aria-expanded="${open}" aria-label="${escapeHTML(group.name)}的二级分组">▸</button>` : ""}</div>
         ${open ? `<div class="archive-picker-children">${children.map(option).join("")}</div>` : ""}`;
     }).join("");
+    const trashOption = allowAll || host.id !== "archiveTargetPicker" ? "" : `<div class="archive-picker-trash">${option(trashArchiveGroup)}</div>`;
+    menu.innerHTML = allOption + trashOption + renderedOptions;
     position();
     menu.scrollTop = menuScrollTop;
   }
@@ -4555,20 +4534,24 @@ const setArchiveFilterPicker = setupArchiveGroupPicker($("#archiveFilterPicker")
   renderArchiveGroupOptions();
   renderRows();
 }, true);
+function archiveListHash(group) {
+  return group === "all" ? "#/archives?group=all" : "#/archives";
+}
+
+function archiveTrashQuery() {
+  return archiveReturnGroup === "all" ? "?group=trash&returnGroup=all" : "?group=trash";
+}
+
 $("#archiveTrashShortcut").addEventListener("click", () => {
   archiveSelectionInitialized = true;
-  if (state.archiveGroupFilter !== trashArchiveGroupID) archiveReturnGroup = state.archiveGroupFilter;
-  else {
-    const remembered = localStorage.getItem("workflow.archiveRootGroup");
-    archiveReturnGroup = state.archiveGroups.some(({ id }) => id === remembered) ? remembered : defaultArchiveGroup.id;
-  }
   if (state.archiveGroupFilter === trashArchiveGroupID) {
-    state.archiveGroupFilter = state.archiveGroups.some(({ id }) => id === archiveReturnGroup)
+    state.archiveGroupFilter = archiveReturnGroup === "all" || state.archiveGroups.some(({ id }) => id === archiveReturnGroup)
       ? archiveReturnGroup : defaultArchiveGroup.id;
-    activeRouteHash = state.archiveGroupFilter === "all" ? "#/archives?group=all" : "#/archives";
+    activeRouteHash = archiveListHash(state.archiveGroupFilter);
   } else {
+    archiveReturnGroup = state.archiveGroupFilter;
     state.archiveGroupFilter = trashArchiveGroupID;
-    activeRouteHash = "#/archives?group=trash";
+    activeRouteHash = "#/archives" + archiveTrashQuery();
   }
   history.replaceState(null, "", activeRouteHash);
   renderRows();
@@ -4580,7 +4563,7 @@ function renderArchiveGroupOptions(targetID = archiveTargetGroup) {
     state.archiveGroupFilter = defaultArchiveGroup.id;
   }
   setArchiveFilterPicker(state.archiveGroupFilter);
-  archiveTargetGroup = state.archiveGroups.some(({ id }) => id === targetID) ? targetID : defaultArchiveGroup.id;
+  archiveTargetGroup = targetID === trashArchiveGroupID || state.archiveGroups.some(({ id }) => id === targetID) ? targetID : defaultArchiveGroup.id;
   setArchiveTargetPicker(archiveTargetGroup);
 }
 
@@ -4596,8 +4579,6 @@ async function refreshArchiveGroups() {
     const remembered = localStorage.getItem("workflow.archiveRootGroup");
     if (state.archiveGroups.some(({ id }) => id === remembered)) state.archiveGroupFilter = remembered;
   }
-  const remembered = localStorage.getItem("workflow.archiveRootGroup");
-  if (state.archiveGroups.some(({ id }) => id === remembered)) archiveReturnGroup = remembered;
   renderArchiveGroupOptions();
   if (state.filter === "archived") renderRows();
 }
@@ -5273,9 +5254,29 @@ $("#createForm").addEventListener("submit", (event) => {
   const button = $("#createSubmit"), errorBox = $("#formError");
   void runButtonRequest(button, async () => {
     errorBox.classList.add("hidden");
+    const source = originatingRequirement;
+    const requirementId = source?.id;
     const images = [...createAttachments];
-    const requirementId = originatingRequirementID;
-    if (requirementId) data.requirementId = requirementId;
+    if (source) {
+      await createRequirementEditor.whenReady();
+      if (!$("#createDialog").open || originatingRequirement !== source) return;
+      const edited = createRequirementEditor.value();
+      if (!edited.body.trim()) {
+        errorBox.textContent = "请输入需求正文";
+        errorBox.classList.remove("hidden");
+        createRequirementEditor.focus();
+        return;
+      }
+      const content = requirementTaskContent({ ...source, ...edited });
+      data.requirement = content.text;
+      data.requirementId = requirementId;
+      images.unshift(...content.images);
+      if (images.length > 4) {
+        errorBox.textContent = "正文图片和附件合计最多 4 张，请移除多余的图片。";
+        errorBox.classList.remove("hidden");
+        return;
+      }
+    }
     if (images.length) data.images = images.map((image) => image.dataURL);
     const creation = { startedAt: new Date().toISOString() };
     state.filter = activeTaskFilter;
@@ -5300,7 +5301,11 @@ $("#createForm").addEventListener("submit", (event) => {
       history.pushState(null, "", taskHash);
       activeRouteHash = taskHash;
       form.reset();
-      originatingRequirementID = "";
+      $("#createRequirementInput").hidden = false;
+      $("#createRequirementPreview").hidden = true;
+      form.elements.requirement.disabled = false;
+      originatingRequirement = null;
+      createRequirementEditor.reset();
       createAttachments.length = 0;
       renderCreateAttachments();
       state.selected = task;
@@ -5411,3 +5416,5 @@ deploymentLogDialog.addEventListener("close", () => {
 void renderRoute();
 refreshStatus();
 
+
+mountAssistant({ api, renderMarkdown, readAttachments, thinkingHTML, escapeHTML });

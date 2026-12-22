@@ -276,8 +276,66 @@ export function requirementTaskContent(item) {
     }
     return `[图片 ${numbers.get(id)}：${label || "正文图片"}]`;
   });
-  const links = [item.sourceUrl && "原始需求文档：" + item.sourceUrl];
-  return { text: [item.title, body, ...links.filter(Boolean)].join("\n\n"), images };
+  return { text: [item.title, body].join("\n\n"), images };
+}
+
+function requirementPicture(image, item) {
+  const picture = document.createElement("span");
+  picture.className = "requirement-editor-picture";
+  picture.contentEditable = "false";
+  picture.dataset.requirementImage = item.id;
+  image.draggable = false;
+  if (item.width) image.style.width = item.width + "px";
+  const frame = document.createElement("span");
+  frame.className = "requirement-picture-frame";
+  frame.append(image);
+  picture.append(frame);
+  picture.addEventListener("keydown", (event) => {
+    if (event.target !== picture || !picture.hasAttribute("data-image-preview") || !["Enter", " "].includes(event.key)) return;
+    event.preventDefault();
+    picture.click();
+  });
+  return { picture, frame };
+}
+
+function setPicturePreview(picture, preview) {
+  picture.toggleAttribute("data-image-preview", preview);
+  if (preview) {
+    picture.setAttribute("role", "button");
+    picture.setAttribute("aria-label", "放大正文图片");
+    picture.tabIndex = 0;
+  } else {
+    picture.removeAttribute("role");
+    picture.removeAttribute("aria-label");
+    picture.removeAttribute("tabindex");
+  }
+  const handle = picture.querySelector(".requirement-image-resize");
+  if (handle) handle.hidden = preview;
+}
+
+function renderRequirementBody(target, item, images, renderMarkdown, attachImage) {
+  if (item?.bodyHtml) {
+    const template = document.createElement("template");
+    template.innerHTML = item.bodyHtml;
+    target.replaceChildren(richFragment(template.content, (node, parent) => {
+      if (node.tagName !== "IMG") return false;
+      const stored = images.get(node.dataset.requirementImageId);
+      if (stored && imageDataURL.test(stored.dataUrl)) {
+        const image = document.createElement("img");
+        image.src = stored.dataUrl;
+        image.alt = node.alt || "图片";
+        image.dataset.requirementImageId = stored.id;
+        parent.append(attachImage(image, stored));
+      } else if (node.alt) parent.append(node.alt);
+      return true;
+    }));
+  } else {
+    renderRequirementContent(target, item?.body, [...images.values()], renderMarkdown);
+    for (const image of target.querySelectorAll("img[data-requirement-image-id]")) {
+      const preview = image.parentElement;
+      preview.replaceWith(attachImage(image, images.get(image.dataset.requirementImageId)));
+    }
+  }
 }
 
 function markdownFromEditor(root) {
@@ -353,10 +411,10 @@ function markdownFromEditor(root) {
 }
 
 export function requirementEditor(form, renderMarkdown, readAttachments) {
-  const body = form.querySelector("#requirementBody");
-  const fileInput = form.querySelector("#requirementInlineImages");
-  const menu = form.querySelector("#requirementEditorMenu");
-  const message = form.querySelector("#requirementEditorMessage");
+  const body = form.querySelector(".requirement-editable");
+  const fileInput = form.querySelector("[data-requirement-image-input]");
+  const menu = form.querySelector(".requirement-editor-menu");
+  const message = form.querySelector(".requirement-editor-message");
   let history = [];
   let historyIndex = 0;
   let images = new Map();
@@ -423,6 +481,31 @@ export function requirementEditor(form, renderMarkdown, readAttachments) {
     return range;
   }
 
+  function adjacentPicture(range, backward) {
+    if (!range?.collapsed) return null;
+    const { startContainer, startOffset } = range;
+    const sibling = (node) => backward ? node.previousSibling : node.nextSibling;
+    let next;
+    if (startContainer.nodeType === Node.TEXT_NODE) {
+      if (startOffset !== (backward ? 0 : startContainer.length)) return null;
+      next = sibling(startContainer);
+    } else {
+      next = startContainer.childNodes[startOffset - (backward ? 1 : 0)];
+    }
+    while (next?.nodeType === Node.TEXT_NODE && !next.length) next = sibling(next);
+    return next?.nodeType === Node.ELEMENT_NODE && next.matches(".requirement-editor-picture") ? next : null;
+  }
+
+  function removePicture(picture) {
+    if (!body.isContentEditable || !body.contains(picture)) return;
+    const range = document.createRange();
+    range.setStartBefore(picture);
+    range.collapse(true);
+    picture.remove();
+    moveCaret(range);
+    recordEdit();
+  }
+
   function pictureAtPointer(event) {
     const direct = event.target.closest(".requirement-editor-picture");
     if (direct) return direct;
@@ -482,20 +565,6 @@ export function requirementEditor(form, renderMarkdown, readAttachments) {
     changed = true;
   }
 
-  function setPicturePreview(picture, preview) {
-    picture.toggleAttribute("data-image-preview", preview);
-    if (preview) {
-      picture.setAttribute("role", "button");
-      picture.setAttribute("aria-label", "放大正文图片");
-      picture.tabIndex = 0;
-    } else {
-      picture.removeAttribute("role");
-      picture.removeAttribute("aria-label");
-      picture.removeAttribute("tabindex");
-    }
-    picture.querySelector(".requirement-image-resize").hidden = preview;
-  }
-
   function setEditable(editable) {
     body.contentEditable = String(editable);
     body.setAttribute("aria-readonly", String(!editable));
@@ -504,12 +573,7 @@ export function requirementEditor(form, renderMarkdown, readAttachments) {
 
   function attachEditorImage(image) {
     const item = images.get(image.dataset.requirementImageId);
-    const picture = document.createElement("span");
-    picture.className = "requirement-editor-picture";
-    picture.contentEditable = "false";
-    picture.dataset.requirementImage = item.id;
-    image.draggable = false;
-    if (item.width) image.style.width = item.width + "px";
+    const { picture, frame } = requirementPicture(image, item);
     const handle = document.createElement("button");
     handle.type = "button";
     handle.className = "requirement-image-resize";
@@ -544,16 +608,8 @@ export function requirementEditor(form, renderMarkdown, readAttachments) {
       resize(image.getBoundingClientRect().width + (event.key === "ArrowRight" ? 12 : -12));
       recordEdit();
     });
-    const frame = document.createElement("span");
-    frame.className = "requirement-picture-frame";
-    frame.append(image, handle);
-    picture.append(frame);
+    frame.append(handle);
     setPicturePreview(picture, !body.isContentEditable);
-    picture.addEventListener("keydown", (event) => {
-      if (event.target !== picture || body.isContentEditable || !["Enter", " "].includes(event.key)) return;
-      event.preventDefault();
-      picture.click();
-    });
     return picture;
   }
 
@@ -699,28 +755,7 @@ export function requirementEditor(form, renderMarkdown, readAttachments) {
     changed = false;
     selection = null;
     images = new Map((item?.images || []).map((image) => [image.id, { ...image }]));
-    if (originalHTML) {
-      const template = document.createElement("template");
-      template.innerHTML = originalHTML;
-      body.replaceChildren(richFragment(template.content, (node, target) => {
-        if (node.tagName !== "IMG") return false;
-        const stored = images.get(node.dataset.requirementImageId);
-        if (stored && imageDataURL.test(stored.dataUrl)) {
-          const image = document.createElement("img");
-          image.src = stored.dataUrl;
-          image.alt = node.alt || "图片";
-          image.dataset.requirementImageId = stored.id;
-          target.append(attachEditorImage(image));
-        } else if (node.alt) target.append(node.alt);
-        return true;
-      }));
-    } else {
-      renderRequirementContent(body, originalBody, [...images.values()], renderMarkdown);
-      for (const image of body.querySelectorAll("img[data-requirement-image-id]")) {
-        const preview = image.parentElement;
-        preview.replaceWith(attachEditorImage(image));
-      }
-    }
+    renderRequirementBody(body, item, images, renderMarkdown, attachEditorImage);
   }
 
   function recordEdit() {
@@ -939,6 +974,8 @@ export function requirementEditor(form, renderMarkdown, readAttachments) {
     range ??= insertionRange().cloneRange();
     const anchor = range.startContainer.nodeType === Node.ELEMENT_NODE ? range.startContainer : range.startContainer.parentElement;
     const cell = event.target.closest("td, th") || anchor?.closest("td, th");
+    const picture = event.target.closest(".requirement-editor-picture") ||
+      (!(event instanceof MouseEvent) && adjacentPicture(range, true));
     const merge = cell && selectedCells(cell.closest("table"), range);
     menu.replaceChildren();
     function action(label, run, { disabled = false, shortcut, separate = false } = {}) {
@@ -978,6 +1015,7 @@ export function requirementEditor(form, renderMarkdown, readAttachments) {
       recordEdit();
     }, { separate: true });
     action("插入图片", () => fileInput.click());
+    if (picture) action("删除图片", () => removePicture(picture));
     if (cell && body.contains(cell)) {
       action("合并选中单元格", () => mergeCells(merge), { disabled: !merge, separate: true });
       action("在上方插入行", () => editTable(cell, "row"));
@@ -1026,6 +1064,15 @@ export function requirementEditor(form, renderMarkdown, readAttachments) {
     if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
       openMenu(event);
       return;
+    }
+    if (!event.isComposing && !event.altKey && !event.metaKey && !event.ctrlKey &&
+        (event.key === "Backspace" || event.key === "Delete")) {
+      const picture = adjacentPicture(currentSelection(), event.key === "Backspace");
+      if (picture) {
+        event.preventDefault();
+        removePicture(picture);
+        return;
+      }
     }
     if (event.isComposing || event.altKey || !(event.metaKey || event.ctrlKey)) return;
     const key = event.key.toLowerCase();
