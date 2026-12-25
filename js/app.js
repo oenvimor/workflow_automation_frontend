@@ -393,6 +393,20 @@ function executionActivityHTML(steps, activities, key, activeStep) {
   }).join("");
 }
 
+function applyExecutionStep(message, step) {
+  const steps = message.steps ||= [];
+  const index = steps.findIndex(item => item.id === step.id);
+  if (index >= 0) steps[index] = step;
+  else {
+    steps.push(step);
+    (message.activities ||= []).push({ stepId: step.id });
+  }
+  if (!isExecutionCommand(step) || step.status === "running") return 0;
+  message.recentCommandID = step.id;
+  message.recentCommandUntil = Date.now() + recentCommandDuration;
+  return recentCommandDuration;
+}
+
 function executionCommandsHTML(message, live = false) {
   const steps = message.steps || [];
   const activities = message.activities || [];
@@ -984,20 +998,11 @@ function startConversationStream(taskID) {
         state.activeStreamMessage = { role: "codex", createdAt: messageTime, text: "", rawText: "", streaming: true, steps: [] };
         state.conversation.push(state.activeStreamMessage);
       }
-      const steps = state.activeStreamMessage.steps ||= [];
       if (update.step) {
-        const index = steps.findIndex((step) => step.id === update.step.id);
-        if (index >= 0) steps[index] = update.step;
-        else {
-          steps.push(update.step);
-          (state.activeStreamMessage.activities ||= []).push({ stepId: update.step.id });
-        }
         const active = state.activeStreamMessage;
         active.startedAt ||= messageTime;
         active.reconnect = null;
-        if (isExecutionCommand(update.step) && update.step.status !== "running") {
-          active.recentCommandID = update.step.id;
-          active.recentCommandUntil = Date.now() + recentCommandDuration;
+        if (applyExecutionStep(active, update.step)) {
           clearTimeout(recentCommandTimer);
           recentCommandTimer = setTimeout(() => {
             if (state.conversationStream === stream && state.activeStreamMessage === active && !active.finalAnswer) renderConversation();
@@ -1998,7 +2003,17 @@ function showTaskWorkspace(archiveNavigation = false) {
   setPage("workspacePage", "任务工作区", archiveNavigation);
 }
 
+let assistant;
+function setAssistantTask(task) {
+  if (assistant?.taskID === task?.id && assistant?.cwd === task?.repositoryPath) return;
+  assistant?.dispose();
+  assistant = task?.repositoryPath ? mountAssistant({
+    taskID: task.id, cwd: task.repositoryPath, api, renderMarkdown, readAttachments, thinkingHTML, applyExecutionStep, executionCommandsHTML, escapeHTML
+  }) : null;
+}
+
 function leaveTaskWorkspace() {
+  setAssistantTask(null);
   usagePanel.close();
   state.pendingCreation = null;
   state.historyPhase = null;
@@ -3547,6 +3562,7 @@ $("#workspace").addEventListener("click", (event) => {
 
 function renderWorkspace({ entering = false } = {}) {
   const selected = state.selected;
+  setAssistantTask(document.body.classList.contains("workspace-active") ? selected : null);
   if (!selected) return;
   const submission = state.approvalSubmission;
   const pendingApproval = submission?.taskID === selected.id && selected.phase === submission.phase &&
@@ -5283,6 +5299,7 @@ $("#createForm").addEventListener("submit", (event) => {
     state.pendingCreation = creation;
     $("#createDialog").close();
     stopConversationStream();
+    setAssistantTask(null);
     gitExplorer.setTask({ id: "pending", pending: true, repositoryPath: data.repositoryPath });
     state.selected = null;
     state.conversation = [{ role: "user", text: initialTaskMessage(data), imagePreviews: images, createdAt: creation.startedAt }];
@@ -5415,6 +5432,3 @@ deploymentLogDialog.addEventListener("close", () => {
 });
 void renderRoute();
 refreshStatus();
-
-
-mountAssistant({ api, renderMarkdown, readAttachments, thinkingHTML, escapeHTML });

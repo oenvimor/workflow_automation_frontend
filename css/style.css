@@ -1418,10 +1418,10 @@ a.phase-step:hover .phase-label, a.phase-step:focus-visible .phase-label { color
   grid-template-columns:
     var(--task-column-title, minmax(170px, 1.75fr))
     var(--task-column-priority, minmax(72px, .65fr))
+    var(--task-column-progress, minmax(126px, 1fr))
     var(--task-column-requirement-status, minmax(96px, .9fr))
     var(--task-column-due, minmax(130px, 1fr))
     var(--task-column-time, minmax(78px, .65fr))
-    var(--task-column-progress, minmax(126px, 1fr))
     var(--requirement-actions-track, 190px);
 }
 .requirement-table :is(.table-head, #requirementRows) {
@@ -2067,6 +2067,11 @@ a.dashboard-metric:is(:hover, :focus-visible) { border-color: var(--brand); }
 .assistant-launch { display: grid; place-items: center; width: 46px; height: 46px; padding: 0; border: 0; border-radius: 50%; background: #5345cf; color: white; font-size: 24px; cursor: grab; touch-action: none; box-shadow: 0 5px 18px #24204b38; }
 .assistant-launch.is-dragging { cursor: grabbing; }
 .assistant-panel { position: absolute; right: 0; bottom: 56px; display: flex; flex-direction: column; width: min(420px, calc(100vw - 40px)); height: min(570px, calc(100dvh - 100px)); overflow: hidden; border: 1px solid var(--line); border-radius: 16px; background: var(--surface); color: var(--ink); box-shadow: 0 12px 38px #24204b30; }
+.assistant-resize { position: absolute; z-index: 3; touch-action: none; user-select: none; }
+.assistant-resize-top { inset: 0 12px auto; height: 7px; cursor: ns-resize; }
+.assistant-resize-left, .assistant-resize-right { top: 12px; bottom: 12px; width: 6px; cursor: ew-resize; }
+.assistant-resize-left { left: 0; }
+.assistant-resize-right { right: 0; }
 .assistant-panel[hidden] { display: none; }
 .assistant-panel > header { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
 .assistant-panel > header strong { margin-right: auto; }

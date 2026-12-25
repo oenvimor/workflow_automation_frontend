@@ -321,16 +321,16 @@ export function requirementViews({ api, setStatusRoute, createTask, describeTask
     name.append(title);
     if (!iterationPage && item.iterationName) appendCell(name, item.iterationName, "task-sub");
     appendPriority(appendCell(row, ""), item.priority);
-    const statusCell = appendCell(row, "");
-    appendCell(statusCell, requirementStatus(item), requirementStatusClass(item));
-    appendCell(row, item.dueDate?.replace("T", " ") || "—", "phase");
-    appendCell(row, timeAgo(item.createdAt), "time").title = timeFormat.format(new Date(item.createdAt));
     const { phase, status: [statusLabel, style] } = describeTask(item);
     const progress = appendCell(row, item.taskId ? "" : "—", "requirement-task-progress");
     if (item.taskId) {
       if (phase) appendCell(progress, phase, "phase");
       appendCell(progress, item.taskStatus ? statusLabel || "已关联" : "任务已删除", "state " + (style || ""));
     }
+    const statusCell = appendCell(row, "");
+    appendCell(statusCell, requirementStatus(item), requirementStatusClass(item));
+    appendCell(row, item.dueDate?.replace("T", " ") || "—", "phase");
+    appendCell(row, timeAgo(item.createdAt), "time").title = timeFormat.format(new Date(item.createdAt));
     if (iterationPage) appendCell(row, item.iterationName || "—", "phase");
     if (!iterationPage) row.append(requirementActions(item, true));
     return row;

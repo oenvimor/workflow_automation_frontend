@@ -1,6 +1,6 @@
 import { bindEffortSlider, effortLabel, effortSliderHTML, modelEfforts } from "./model-effort.js";
 
-export function mountAssistant({ api, renderMarkdown, readAttachments, thinkingHTML, escapeHTML }) {
+export function mountAssistant({ taskID, cwd, api, renderMarkdown, readAttachments, thinkingHTML, applyExecutionStep, executionCommandsHTML, escapeHTML }) {
   const widget = document.createElement("aside");
   widget.className = "assistant-widget";
   widget.innerHTML = `
@@ -29,6 +29,8 @@ export function mountAssistant({ api, renderMarkdown, readAttachments, thinkingH
       </form>
     </section>`;
   document.body.append(widget);
+  const lifetime = new AbortController();
+  widget.querySelector("header strong").title = cwd;
   const find = (selector) => widget.querySelector(selector);
   const launcher = find(".assistant-launch");
   const panel = find(".assistant-panel");
@@ -57,9 +59,12 @@ export function mountAssistant({ api, renderMarkdown, readAttachments, thinkingH
 
   let position;
   let drag;
+  let resizedBox;
+  const margin = 8;
+  const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
   let suppressClick = false;
   const positionKey = "workflow.assistantPosition";
-  const openKey = "workflow.assistantOpen";
+  const openKey = "workflow.assistantOpen." + taskID;
   try {
     const saved = JSON.parse(localStorage.getItem(positionKey));
     if (Number.isFinite(saved?.x) && Number.isFinite(saved?.y)) position = saved;
@@ -75,11 +80,22 @@ export function mountAssistant({ api, renderMarkdown, readAttachments, thinkingH
     }
     if (panel.hidden) return;
     const anchor = launcher.getBoundingClientRect();
-    const margin = 8;
     const gap = 10;
     const above = anchor.top - margin - gap;
     const below = innerHeight - anchor.bottom - margin - gap;
     const openAbove = above >= Math.min(570, innerHeight - 100) || above >= below;
+    if (resizedBox) {
+      const width = Math.min(resizedBox.width, innerWidth - 2 * margin);
+      const height = Math.min(resizedBox.height, openAbove ? above : below);
+      const left = clamp(anchor.left + resizedBox.x, margin, innerWidth - width - margin);
+      const top = openAbove ? anchor.top - gap - height
+        : clamp(anchor.top + resizedBox.bottom - height, anchor.bottom + gap, innerHeight - height - margin);
+      Object.assign(panel.style, {
+        left: `${left - anchor.left}px`, top: `${top - anchor.top}px`, right: "auto", bottom: "auto",
+        width: `${width}px`, height: `${height}px`, maxHeight: "none"
+      });
+      return;
+    }
     panel.style.maxHeight = `${Math.max(openAbove ? above : below, 0)}px`;
     const left = Math.min(Math.max(anchor.right - panel.offsetWidth, margin), innerWidth - panel.offsetWidth - margin);
     panel.style.left = `${left - anchor.left}px`;
@@ -88,8 +104,39 @@ export function mountAssistant({ api, renderMarkdown, readAttachments, thinkingH
     panel.style.bottom = openAbove ? `${anchor.height + gap}px` : "auto";
   }
 
+  let resize;
+  for (const edge of ["top", "left", "right"]) {
+    const handle = document.createElement("div");
+    handle.className = `assistant-resize assistant-resize-${edge}`;
+    panel.append(handle);
+    handle.addEventListener("pointerdown", event => {
+      if (event.button !== 0 || resize || drag) return;
+      event.preventDefault();
+      handle.setPointerCapture(event.pointerId);
+      resize = { id: event.pointerId, x: event.clientX, y: event.clientY, rect: panel.getBoundingClientRect() };
+    });
+    handle.addEventListener("pointermove", event => {
+      if (resize?.id !== event.pointerId) return;
+      const { rect, x, y } = resize;
+      const dx = event.clientX - x;
+      const dy = event.clientY - y;
+      const minWidth = Math.min(340, rect.width);
+      const minHeight = Math.min(300, rect.height);
+      const left = edge === "left" ? clamp(rect.left + dx, margin, rect.right - minWidth) : rect.left;
+      const right = edge === "right" ? clamp(rect.right + dx, rect.left + minWidth, innerWidth - margin) : rect.right;
+      const anchor = launcher.getBoundingClientRect();
+      const minTop = rect.top >= anchor.bottom ? anchor.bottom + 10 : margin;
+      const top = edge === "top" ? clamp(rect.top + dy, minTop, rect.bottom - minHeight) : rect.top;
+      resizedBox = { x: left - anchor.left, bottom: rect.bottom - anchor.top, width: right - left, height: rect.bottom - top };
+      placeWidget();
+    });
+    handle.addEventListener("lostpointercapture", event => {
+      if (resize?.id === event.pointerId) resize = null;
+    });
+  }
+
   launcher.addEventListener("pointerdown", (event) => {
-    if (event.button !== 0 || drag) return;
+    if (event.button !== 0 || drag || resize) return;
     suppressClick = false;
     const rect = launcher.getBoundingClientRect();
     drag = { id: event.pointerId, x: event.clientX, y: event.clientY, left: rect.left, top: rect.top, moved: false };
@@ -117,7 +164,7 @@ export function mountAssistant({ api, renderMarkdown, readAttachments, thinkingH
   launcher.addEventListener("pointerup", finishDrag);
   launcher.addEventListener("pointercancel", finishDrag);
   launcher.addEventListener("lostpointercapture", finishDrag);
-  window.addEventListener("resize", placeWidget);
+  window.addEventListener("resize", placeWidget, { signal: lifetime.signal });
   placeWidget();
 
   function show(open, restoreFocus = true) {
@@ -133,6 +180,20 @@ export function mountAssistant({ api, renderMarkdown, readAttachments, thinkingH
     launcher.setAttribute("aria-expanded", String(open));
     const focusTarget = open ? (form.hidden ? reset : input) : launcher;
     if (restoreFocus) focusTarget.focus({ preventScroll: true });
+  }
+
+  function renderReply(node, text) {
+    node.classList.add("conversation-text");
+    node.innerHTML = renderMarkdown(text || "");
+  }
+
+  function renderExecution(reply, turn, live) {
+    const process = reply.previousElementSibling;
+    const container = process?.classList.contains("assistant-execution")
+      ? process : document.createElement("div");
+    container.className = "assistant-message assistant-execution conversation-text";
+    container.innerHTML = executionCommandsHTML(turn, live);
+    if (!container.isConnected) reply.before(container);
   }
 
   function addMessage(role, text = "") {
@@ -276,7 +337,7 @@ export function mountAssistant({ api, renderMarkdown, readAttachments, thinkingH
       suppressClick = false;
       return;
     }
-    show(panel.hidden);
+    if (panel.hidden) show(true);
   };
 
   async function loadModels() {
@@ -307,10 +368,9 @@ export function mountAssistant({ api, renderMarkdown, readAttachments, thinkingH
   document.addEventListener("click", (event) => {
     if (panel.hidden) return;
     const path = event.composedPath();
-    if (!path.includes(widget)) show(false, false);
-    else if (!path.includes(settings)) showSettings(false);
+    if (!path.includes(settings)) showSettings(false);
     else if (!path.includes(modelList) && !path.includes(modelTrigger)) showModels(false);
-  }, { capture: true });
+  }, { capture: true, signal: lifetime.signal });
   panel.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
     if (!modelList.hidden) {
@@ -319,8 +379,6 @@ export function mountAssistant({ api, renderMarkdown, readAttachments, thinkingH
     } else if (!settingsPanel.hidden) {
       showSettings(false);
       settingsTrigger.focus();
-    } else {
-      show(false);
     }
   });
   refreshEfforts();
@@ -363,7 +421,7 @@ export function mountAssistant({ api, renderMarkdown, readAttachments, thinkingH
     loadingHistory = true;
     historyList.textContent = "正在加载…";
     try {
-      const sessions = await api("/api/codex/assistant/history");
+      const sessions = await api("/api/codex/assistant/history?taskId=" + encodeURIComponent(taskID));
       historyList.replaceChildren();
       if (!sessions.length) historyList.textContent = "暂无历史会话";
       for (const entry of sessions) {
@@ -379,7 +437,7 @@ export function mountAssistant({ api, renderMarkdown, readAttachments, thinkingH
           reset.disabled = true;
           item.disabled = true;
           try {
-            const messages = await api("/api/codex/assistant/history?session=" + encodeURIComponent(entry.id));
+            const messages = await api("/api/codex/assistant/history?taskId=" + encodeURIComponent(taskID) + "&session=" + encodeURIComponent(entry.id));
             session = entry.id;
             list.replaceChildren();
             input.value = "";
@@ -388,8 +446,8 @@ export function mountAssistant({ api, renderMarkdown, readAttachments, thinkingH
             for (const message of messages) {
               const node = addMessage(message.role, message.text);
               if (message.role === "codex") {
-                node.classList.add("conversation-text");
-                node.innerHTML = renderMarkdown(message.text);
+                if (message.steps?.length) renderExecution(node, message, false);
+                renderReply(node, message.text);
               }
               for (const name of message.images || []) {
                 const image = new Image();
@@ -473,12 +531,14 @@ export function mountAssistant({ api, renderMarkdown, readAttachments, thinkingH
     const reply = addMessage("codex");
     reply.innerHTML = thinkingHTML("正在连接 Codex");
     let text = "";
+    const turn = { steps: [], startedAt: new Date().toISOString() };
+    let recentTimer;
     let question;
     try {
       const response = await fetch("/api/codex/assistant", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session, message, images, model: model.value, reasoningEffort }),
+        body: JSON.stringify({ taskId: taskID, session, message, images, model: model.value, reasoningEffort }),
         signal: controller.signal,
       });
       if (!response.ok) {
@@ -491,6 +551,8 @@ export function mountAssistant({ api, renderMarkdown, readAttachments, thinkingH
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
+        const previousText = text;
+        let stepsChanged = false;
         buffer += value;
         let newline;
         while ((newline = buffer.indexOf("\n")) >= 0) {
@@ -499,28 +561,41 @@ export function mountAssistant({ api, renderMarkdown, readAttachments, thinkingH
           if (update.type === "error") throw new Error(update.text);
           if (update.type === "turn_started" && !text) {
             reply.innerHTML = thinkingHTML();
+          } else if (update.type === "step" && update.step) {
+            const duration = applyExecutionStep(turn, update.step);
+            if (duration) {
+              clearTimeout(recentTimer);
+              recentTimer = setTimeout(() => renderExecution(reply, turn, true), duration);
+            }
+            stepsChanged = true;
           } else if (update.type === "delta") {
             text += update.text;
-            reply.textContent = text;
           } else if (update.type === "question") {
             question?.remove();
             question = showQuestion(update.question);
           } else if (update.type === "done") {
+            clearTimeout(recentTimer);
             completed = true;
             text = update.text || text;
-            reply.innerHTML = renderMarkdown(text);
-            reply.classList.add("conversation-text");
           }
         }
+        if (turn.steps.length && (stepsChanged || completed)) {
+          if (!text) reply.replaceChildren();
+          renderExecution(reply, turn, !completed);
+        }
+        if (text !== previousText || completed) renderReply(reply, text);
         list.scrollTop = list.scrollHeight;
       }
       if (!completed) throw new Error("Codex 连接已断开");
     } catch (error) {
       if (!controller.signal.aborted) {
-        if (!text) reply.remove();
+        if (turn.steps.length) renderExecution(reply, turn, false);
+        if (text) renderReply(reply, text);
+        else reply.remove();
         addMessage("error", error.message);
       }
     } finally {
+      clearTimeout(recentTimer);
       question?.remove();
       if (running === controller) {
         controller.abort();
@@ -535,4 +610,12 @@ export function mountAssistant({ api, renderMarkdown, readAttachments, thinkingH
   } catch {
     // The history list is still the first view when the launcher is opened.
   }
+  return {
+    taskID, cwd,
+    dispose() {
+      lifetime.abort();
+      running?.abort();
+      widget.remove();
+    }
+  };
 }
