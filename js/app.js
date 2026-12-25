@@ -99,7 +99,7 @@ const phaseLabels = {
   release: "自动发布", done: "完成",
 };
 
-const usagePanel = taskUsagePanel({ api, taskURL, selected: () => state.selected?.id, phaseLabels, escapeHTML });
+const usagePanel = taskUsagePanel({ api, taskURL, taskTitle: () => state.selected?.title, selected: () => state.selected?.id, phaseLabels, escapeHTML });
 document.addEventListener("click", event => {
   const button = event.target.closest("[data-usage-turn]");
   if (button) usagePanel.open(button.dataset.usageTurn);
